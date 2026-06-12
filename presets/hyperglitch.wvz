@@ -1,0 +1,246 @@
+meta {
+  name: "Hyperglitch"
+  author: "wayviz"
+  description: "Neurofunk kaleido-glitch core - polar spectrogram tunnel in a beat-stepped kaleidoscope, latched sigil, datamosh tearing, toxic ghost trails"
+}
+
+# =====================================================================
+# PARAMS - live knobs
+# =====================================================================
+param glitch_amt  = 1.0  min 0.0 max 2.0    # datamosh tearing strength
+param bloom_amt   = 0.9  min 0.0 max 3.0    # bloom mix into final image
+param trail_decay = 0.84 min 0.5 max 0.96   # ghost-trail persistence
+param exposure    = 1.15 min 0.3 max 3.0    # pre-tonemap gain
+
+# =====================================================================
+# SIGNALS - the nervous system
+# =====================================================================
+
+# --- beat timescale: debounced kick + percussive envelope --------------
+signal kick   = trigger(bassflux, 1.0, 0.15)   # debounced kick detector
+signal punch  = env(kick, 0.22)                # percussive decay envelope
+signal strobe = env(kick, 0.05)                # razor-short flash
+
+# --- instant timescale: any-onset detector drives the glitch language --
+signal hit    = trigger(flux, 1.2, 0.10)       # any transient (snare/stab)
+signal glitch = env(hit, 0.13)                 # short gate for UV tearing
+signal gseed  = latch(hit, rand())             # new tear pattern per onset
+
+# --- per-kick latches: discrete jumps, no smoothing --------------------
+signal sigrot = latch(kick, rand()) * tau      # sigil angle snaps per kick
+
+# --- beat-group steps: kaleidoscope segment count jumps every 4 kicks --
+signal segs   = 6 + 2 * counter(everyn(kick, 4), 4)   # 6 -> 8 -> 10 -> 12
+
+# --- rare event: 1-frame inverted flash every 8th kick ------------------
+signal invflash = pulse(everyn(kick, 8), 0.04)
+
+# --- smoothed band energies (VU ballistics) -----------------------------
+signal energy  = smooth(rms, 0.08, 0.45)           # overall loudness
+signal bassenv = smooth(bass + sub * 0.6, 0.03, 0.18)
+signal mids    = smooth(mid + highmid * 0.8, 0.03, 0.15)  # neuro growl band
+
+# --- spectrum fullness: scales the datamosh TEAR magnitude with how full / loud
+#     the spectrum is. From PRE-AGC rawrms (master-AGC bands read flat); rawrms is
+#     bass-dominated in this music, so naturally weighted to lower frequencies.
+#     Soft-kneed to ~0..1.7: a fuller, bass-heavy spectrum tears hard, sparse barely.
+signal rrf      = smooth(rawrms, 0.04, 0.15)
+signal fullness = clamp(pow(rrf / (rrf + 0.08), 1.5) * 2.0, 0.0, 1.7)
+
+# --- phrase timescale: audio-warped clock + slow drifts ------------------
+signal wtime = accum(0.35 + bassenv * 1.8 + punch * 2.5)  # bass-warped time
+signal spin  = accum(0.04 + energy * 0.08)                # accumulated rotation
+signal drift = accum(0.018)                               # slow palette drift
+
+# =====================================================================
+# BUFFERS
+# =====================================================================
+buffer scene  { format: rgba16f }                      # HDR chamber + particles
+buffer trail  { format: rgba16f  persistent: true }    # radial feedback smear
+buffer bloomA { scale: 0.25  format: rgba16f }
+buffer bloomB { scale: 0.25  format: rgba16f }
+
+# =====================================================================
+# PASS: the kaleido-glitch chamber
+# =====================================================================
+pass chamber {
+  target: scene
+  blend: none
+  shader: """
+    vec4 render(vec2 uv) {
+        vec2 p = cuv(uv);
+        p /= 1.0 + punch * 0.10;        // kick zoom pump - the frame HITS
+        float r0 = length(p);
+
+        // phrase-scale accumulated rotation of the whole chamber
+        vec2 q = rot(p, spin * 0.35);
+
+        // discrete kaleidoscope fold - segs steps every 4 kicks
+        vec2 k = kale(q, segs);
+        vec2 pol = polar(k);            // (radius, angle/tau)
+
+        // ---- polar spectrogram tunnel: the past spirals into the center
+        float sage = 1.0 - clamp(pol.x * 0.78, 0.0, 1.0);   // center = 4s ago
+        float sx   = fract(pol.y * segs + sage * 0.9 + wtime * 0.045);
+        float sg   = spectrogram(sx, sage);
+        sg = pow(max(sg - 0.05, 0.0) * 1.6, 2.0);           // crush to black
+        // palette biased into the toxic green/yellow band (purple = accent)
+        vec3 tun = palette_acid(0.38 + 0.28 * fract(sx * 0.5 + sage * 0.8 + drift)) * sg;
+        tun *= 2.2 + punch * 4.5 + strobe * 2.5;            // hits get LOUD
+        // concentric depth bands sliding inward (tunnel feel)
+        tun *= 0.55 + 0.45 * tri01(pol.x * 6.0 - wtime * 0.15);
+        tun *= smoothstep(0.10, 0.30, r0);                  // dark sigil hole
+        tun *= smoothstep(1.55, 0.55, r0);                  // edge falloff
+        vec3 col = tun;
+
+        // ---- hard sector-boundary spokes: make the segment steps READ
+        float af = fract(atan(q.y, q.x) / 6.2831853 * segs);
+        float sectd = min(af, 1.0 - af) / segs;             // angular dist
+        float spoke = smoothstep(0.003, 0.0004, sectd * r0);
+        col += vec3(0.9, 2.4, 0.5) * spoke
+             * (0.15 + mids * 0.7 + punch * 0.7)
+             * smoothstep(0.16, 0.35, r0) * smoothstep(1.5, 0.7, r0);
+
+        // ---- oscilloscope ring: raw waveform wrapped around the sigil
+        float wamp = wave(fract(pol.y * segs + wtime * 0.02));
+        float wr = 0.30 + wamp * 0.045 * (0.4 + energy * 1.6);
+        col += palette_acid(fract(drift + 0.15))
+             * glow(abs(r0 - wr) + 1e-3, 0.004, 1.6)
+             * (0.18 + punch * 0.7);
+
+        // ---- central sigil: razor ngon strokes, snaps to latched angle
+        vec2 sp = rot(p, sigrot);
+        float ssz = 0.16 + punch * 0.05;
+        float s1 = stroke(sdNgon(sp, ssz, 3.0), 0.005);
+        float s2 = stroke(sdNgon(rot(sp, 3.14159265), ssz * 0.58, 3.0), 0.0035);
+        float s3 = stroke(sdNgon(rot(sp, sigrot * 0.5), ssz * 1.5, 6.0), 0.0022);
+        float s4 = stroke(sdCircle(sp, ssz * 1.16), 0.0016);
+        vec3 acid_hot = vec3(1.5, 3.2, 0.7);    // toxic green, HDR
+        vec3 uvpurple = vec3(1.5, 0.35, 3.0);   // blacklight accent
+        col += acid_hot * s1 * (1.4 + punch * 3.5);
+        col += acid_hot * 0.55 * s2 * (0.8 + punch * 2.0);
+        col += uvpurple * s3 * (0.45 + strobe * 2.5);
+        col += vec3(1.2) * s4 * (0.25 + punch * 1.2);
+        col += acid_hot * glow(length(sp) + 8e-3, 0.006, 1.7) * (0.08 + punch * 0.7);
+
+        return vec4(col, 1.0);
+    }
+  """
+}
+
+# =====================================================================
+# PARTICLES: orbiting glow swarm, agitated by the mids (neuro growl)
+# =====================================================================
+particles swarm {
+  count: 49152
+  target: scene
+  blend: add
+  shape: glow
+  spawn: 1500 + mids * 9000 + kick * 45000       # dense + kick bursts
+  life:  1.2 + rnd * 2.2
+  pos:   dir(rnd * 6.2831853) * (0.30 + rnd2 * 0.35)
+  vel:   dir(rnd * 6.2831853 + 1.5708) * (0.25 + mids * 0.6 + iBassFlux * 0.3)
+  acc:   (pos / max(length(pos), 0.05)) * (0.45 - length(pos)) * 2.5 + curl(pos * 2.5 + iTime * 0.25) * (0.5 + mids * 1.2)
+  drag:  0.8
+  size:  0.0030 * (1.0 - t01 * 0.5)
+  color: vec4(mix(vec3(0.5, 2.4, 0.3), vec3(1.4, 0.25, 2.6), step(0.78, rnd3)) * (0.45 + punch * 1.1) * (1.0 - t01), 1.0 - t01)
+}
+
+# =====================================================================
+# PASS: radial feedback - toxic ghost trails spiral into the center
+# =====================================================================
+pass feedback {
+  target: trail
+  blend: none
+  inputs: self, scene
+  shader: """
+    vec4 render(vec2 uv) {
+        vec2 p = cuv(uv);
+        p = rot(p, 0.010 + punch * 0.030);     // rotational smear
+        p *= 1.014 + punch * 0.022;            // zoom: trails fall inward
+        vec2 z = p / vec2(iAspect, 1.0) * 0.5 + 0.5;
+        // per-channel decay: ghosts shift toward UV violet as they age
+        vec3 fb = texture(self_tex, z).rgb * trail_decay * vec3(0.93, 0.88, 1.0);
+        // trails die near the center so the sigil zone stays BLACK
+        fb *= smoothstep(0.03, 0.22, length(cuv(uv)));
+        fb += texture(scene, uv).rgb * 0.45;
+        fb = min(fb, vec3(6.0));               // stop HDR runaway
+        return vec4(fb, 1.0);
+    }
+  """
+}
+
+# =====================================================================
+# BLOOM: two-pass gaussian at quarter res (sources the trail = past+now)
+# =====================================================================
+pass bloom_h {
+  target: bloomA
+  blend: none
+  inputs: trail
+  shader: """
+    vec4 render(vec2 uv) { return blur9(trail, uv, vec2(1.0, 0.0) / iRes); }
+  """
+}
+pass bloom_v {
+  target: bloomB
+  blend: none
+  inputs: bloomA
+  shader: """
+    vec4 render(vec2 uv) { return blur9(bloomA, uv, vec2(0.0, 1.0) / iRes); }
+  """
+}
+
+# =====================================================================
+# IMAGE: composite + the glitch language (datamosh, channel split,
+#        invert flash, scanlines, grain)
+# =====================================================================
+image {
+  inputs: scene, trail, bloomB
+  shader: """
+    // combined HDR composite, sampled per-channel for the chroma split
+    vec3 comp(vec2 uv) {
+        return texture(scene, uv).rgb + texture(trail, uv).rgb * 0.7;
+    }
+
+    vec4 render(vec2 uv) {
+        // kick screen-shake
+        vec2 suv = uv + shake(punch * 0.006, iTime);
+
+        // ---- blocky datamosh tearing, gated by onset env ----
+        vec2 guv = suv;
+        float ga = glitch * glitch_amt * fullness;   // tear magnitude scales with low-weighted spectrum fullness
+        if (ga > 0.01) {
+            // horizontal row tearing - pattern latched per onset (gseed)
+            float row = floor(guv.y * 28.0);
+            float hr  = hash21(vec2(row, floor(gseed * 977.0)));
+            float sel = step(0.55, hash21(vec2(row * 1.7 + 3.1, gseed * 531.0)));
+            guv.x += (hr - 0.5) * ga * 0.22 * sel;
+            // coarse block displacement
+            vec2 cell = floor(guv * vec2(16.0, 9.0));
+            vec2 jmp  = (hash22(cell + gseed * 89.0) - 0.5) * ga * 0.07;
+            guv += jmp * step(0.65, hash21(cell + gseed * 43.0));
+        }
+
+        // ---- hard chromatic channel split ----
+        float ca = 0.0015 + glitch * 0.010 + punch * 0.003;
+        vec3 col;
+        col.r = comp(guv + vec2(ca, 0.0)).r;
+        col.g = comp(guv).g;
+        col.b = comp(guv - vec2(ca, ca * 0.5)).b;
+
+        col += texture(bloomB, guv).rgb * bloom_amt;
+
+        // ---- tonemap, then 1-frame toxic-tinted invert on every 8th kick
+        col = aces(col * exposure);
+        col = mix(col, (vec3(1.0) - col) * vec3(0.62, 0.95, 0.72), step(0.5, invflash));
+
+        // ---- scanlines + vignette + heavy grain + black crush ----
+        col *= 0.88 + 0.12 * sin(uv.y * iRes.y * 3.14159265);
+        col *= vignette(uv, 0.42);
+        col += (grain(uv * iRes, iTime) - 0.5) * 0.055;
+        col = max(col - 0.012, vec3(0.0));     // blacks stay BLACK
+
+        return vec4(col, 1.0);
+    }
+  """
+}

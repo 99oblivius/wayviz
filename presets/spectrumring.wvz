@@ -1,0 +1,395 @@
+meta {
+  name: "Spectrum Ring"
+  author: "wayviz"
+  description: "Inward circular discrete spectrum analyzer - a ring of 96 quantized frequency bars growing toward the center, low bins deep blood red sweeping through hot magenta and neon violet to cool silver at the highs. A persistent peak-hold buffer draws classic falling cap arcs in silver. Bars and caps SLAM inward and glare on the drop, a silver radial flash detonates, color aberration and screen-shake scale with drop+kick. A calm pulsing blood-red sub core with the silver oscilloscope wrapped around it sits at the focal center. A cold metallic vampiric analyzer - silver and magenta on deep black."
+}
+
+# =====================================================================
+# PARAMS - live knobs
+# =====================================================================
+param bar_count   = 96.0 min 48.0 max 128.0  # number of discrete angular sectors (bars)
+param bloom_amt   = 0.85 min 0.0  max 3.0    # bloom mix into final image
+param drop_force  = 1.0  min 0.0  max 2.0    # how violently the drop slams everything
+param exposure    = 1.05 min 0.3  max 3.0    # pre-tonemap gain
+param bar_gain    = 1.0  min 0.3  max 3.0    # master bar-length scale (how far bars reach inward)
+param flash_floor = 0.12 min 0.0  max 0.5    # min ABSOLUTE loudness (rawrms) for a white flash
+param norm_floor  = 0.06 min 0.01 max 0.4    # per-bin AGC floor: lower = quieter freqs reach the centre too
+
+# =====================================================================
+# SIGNALS - the nervous system
+# =====================================================================
+
+# --- BEAT timescale: debounced kick + percussive envelopes ---------------
+signal kick   = trigger(bassflux, 1.2, 0.14)   # body punch, mote bursts, per-kick latches
+signal punch  = env(kick, 0.22)                # fatter percussive body
+
+# --- BEAT FLASH: every bright WHITE flash (tip-core, cap, central detonation,
+#     shock ring, core flash, shake, chroma, bloom, invert) fires ONLY from
+#     here — a sharp pulse on each strong, ON-TEMPO, low kick. (1) TEMPO via the
+#     engine BEAT detector (0.25 s refractory) -> no off-beat flashes; (2)
+#     LOUDNESS via the PRE-AGC rawrms — the normalized bands read high even when
+#     the bass is quiet, which is why a band-gated flash fired during low-
+#     intensity audio. Below flash_floor it is 0, so quiet parts never flash.
+signal beatedge  = trigger(beat, 0.5)
+signal lowloud   = smooth(rawrms, 0.004, 0.06)
+signal loudgate  = smoothstep(flash_floor, flash_floor * 2.0, lowloud)
+signal beatflash = env(beatedge, 0.09) * loudgate
+
+# --- INSTANT timescale: any onset for subtle glitch tearing --------------
+signal hit    = trigger(flux, 1.35, 0.10)      # any transient (snare/stab)
+signal glitch = env(hit, 0.11)                 # short gate for UV row-tear
+signal gseed  = latch(hit, rand())             # new tear pattern per onset
+
+# --- RARE event: 1-frame invert, ONLY every 16th LOUD on-beat hit ---------
+signal loudbeat = beatedge * step(0.5, loudgate)   # a beat that is also loud
+signal invflash = pulse(everyn(loudbeat, 16), 0.04)
+
+# --- MACRO dynamics: the drop is the impact signal -----------------------
+# drop idles ~0 in steady playback and surges through a build into a drop.
+# pow() keeps the build subtle and makes the slam explode. Gate ALL impact.
+signal impact = pow(clamp(drop, 0.0, 1.5), 1.3) * drop_force   # bar-LENGTH + motion slam (NOT the flashes)
+
+# --- SEPARATED level (master-AGC, keeps true relative weight) ------------
+# NOTE: driven from band()/spectrum, NOT the self-gained sub..air scalars,
+# so the lows read big and mids small - frequency separation is preserved.
+signal lows   = pow(band(30.0, 120.0), 2.0)    # gentle at low bass, huge on the drop
+signal core   = smooth(lows, 0.03, 0.22)       # smoothed sub core breath
+signal overall= smooth(band(30.0, 16000.0), 0.05, 0.30)  # whole-frame separated energy
+
+# --- SPECTRUM FULLNESS: how full / loud the spectrum is right now. Built from the
+#     PRE-AGC rawrms — the master-AGC band()/spectrum read flat (they normalize the
+#     fullness away). rawrms is dominated by the LOWS in bass music, so it is
+#     naturally weighted to lower frequencies. Soft-kneed to ~0..1.7 and scales the
+#     screen-tear magnitude: a fuller, bass-heavy spectrum tears hard, sparse barely.
+signal rrf      = smooth(rawrms, 0.04, 0.15)
+signal fullness = clamp(pow(rrf / (rrf + 0.08), 1.5) * 2.0, 0.0, 1.7)
+
+# --- LATCHED per-kick: core sigil snaps to a new angle each kick ---------
+signal coreang = latch(kick, rand()) * tau     # focal core rotation snaps per kick
+signal coreseed= latch(kick, rand())           # per-kick palette jitter
+
+# --- PHRASE timescale: audio-warped clock + slow drifts ------------------
+signal wtime = accum(0.30 + core * 1.4 + punch * 2.2)  # bass-warped time
+signal spin  = accum(0.05 + overall * 0.10)            # accumulated ring rotation
+signal drift = accum(0.012)                            # slow palette drift
+
+# =====================================================================
+# BUFFERS - HDR throughout
+# =====================================================================
+buffer scene  { format: rgba16f }                                  # HDR analyzer + particles
+buffer peaks  { width: 1024  height: 1  format: rgba16f  persistent: true  filter: nearest }  # peak-hold per bar
+buffer trail  { format: rgba16f  persistent: true }                # radial feedback smear
+buffer bloomA { scale: 0.25  format: rgba16f }
+buffer bloomB { scale: 0.25  format: rgba16f }
+
+# =====================================================================
+# PASS: PEAK-HOLD buffer (1024x1). Each texel x = a frequency / bar.
+#   stores the bar height, falls slowly (~0.45/s), keeps the running max.
+#   read back in the ring pass for the falling cap arcs.
+# =====================================================================
+pass peakhold {
+  target: peaks
+  blend: none
+  inputs: self
+  shader: """
+    vec4 render(vec2 uv) {
+        // The buffer is indexed by FREQUENCY (texel x = fx in [0,1]); the ring
+        // pass reads it at its mirrored fx, so caps line up with the bars.
+        float fx   = uv.x;                        // texel x -> frequency
+        float spec = spectrum(fx);
+        // PER-BIN AGC (stored in .g): track each frequency's OWN slow-decaying
+        // max, so every band normalizes to its own range -> all scale to the
+        // centre equally, no low-frequency bias. specN ~1 at this bin's peak.
+        float binMax = max(spec, texture(self_tex, uv).g * exp2(-iDt / 3.0));
+        binMax = max(binMax, 1e-4);
+        float specN  = clamp(spec / max(binMax, norm_floor), 0.0, 1.2);
+        float now    = clamp(pow(specN, 0.8) * bar_gain * (0.9 + impact * 0.3), 0.0, 1.1);
+        // peak-hold of the normalized height (.r) falls slowly for the cap arc.
+        float prev = texture(self_tex, uv).r - iDt * (0.45 + impact * 0.4);
+        return vec4(max(prev, now), binMax, 0.0, 1.0);
+    }
+  """
+}
+
+# =====================================================================
+# PASS: THE INWARD DISCRETE SPECTRUM RING (the hero)
+#   - bar_count angular sectors, frequency = angle (hard quantized edges)
+#   - each bar grows INWARD toward the centre as its freq gets louder
+#   - low bins hot red/orange -> cyan/violet at the highs (hue = freq)
+#   - bright hot glare at each inner bar tip; falling peak-hold cap arc
+#   - calm pulsing sub core with the oscilloscope wrapped around it
+# =====================================================================
+pass ring {
+  target: scene
+  blend: none
+  inputs: peaks
+  shader: """
+    // SATANIC frequency ramp: low = deep BLOOD RED, sweeping through hot MAGENTA
+    // and neon VIOLET to cool SILVER at the highs. HDR values >1 bloom/glow.
+    // a slow phrase-scale `drift` breathes the ramp position a touch so the ring
+    // never sits dead-static, but the freq->colour map stays legible.
+    vec3 satanRamp(float t) {            // 0 = low freq .. 1 = high freq
+        t = clamp(t, 0.0, 1.0) * 4.0;
+        vec3 c0 = vec3(2.6, 0.05, 0.10);    // deep BLOOD RED
+        vec3 c1 = vec3(3.4, 0.07, 0.30);    // arterial CRIMSON
+        vec3 c2 = vec3(3.0, 0.10, 1.30);    // hot MAGENTA
+        vec3 c3 = vec3(1.5, 0.10, 2.60);    // neon VIOLET
+        vec3 c4 = vec3(1.9, 1.95, 2.25);    // cool SILVER
+        if (t < 1.0) return mix(c0, c1, t);
+        if (t < 2.0) return mix(c1, c2, t - 1.0);
+        if (t < 3.0) return mix(c2, c3, t - 2.0);
+        return mix(c3, c4, t - 3.0);
+    }
+    vec3 hueOf(float fx) {
+        // low = blood red -> crimson -> magenta -> violet -> silver at the highs
+        float t = pow(fx, 0.85) + sin(drift * 6.2831853) * 0.02;
+        return satanRamp(t);
+    }
+
+    vec4 render(vec2 uv) {
+        vec2 p = cuv(uv);
+        // drop + on-beat implosion: the whole ring punches inward
+        p /= 1.0 + impact * 0.10 + beatflash * 0.05;
+        float r  = length(p);
+
+        // phrase-scale ring rotation
+        vec2 q   = rot(p, spin * 0.20);
+        float ang = atan(q.y, q.x);                       // -pi..pi
+
+        vec3 col = vec3(0.0);
+
+        // ---- DISCRETE SECTOR: quantize the angle into bar_count bins -----
+        float bins = bar_count;
+        float a01  = ang / 6.2831853 + 0.5;               // 0..1 around the ring
+        float bi   = floor(a01 * bins);                   // discrete bar index (by ANGLE)
+        float bf   = fract(a01 * bins);                   // 0..1 across the sector
+        // hard sector edges: a black gap between every bar (discrete analyzer)
+        float gap  = smoothstep(0.06, 0.12, bf) * smoothstep(0.94, 0.88, bf);
+
+        // ---- MIRRORED frequency mapping: bass at the BOTTOM, highs at the TOP,
+        // the two halves mirror each other, so there is NO seam where the loud
+        // lows jump straight to the quiet highs. Each bar's centre folds to a
+        // triangle: 0 at the bottom (low) -> 1 at the top (high) on BOTH sides.
+        float bc01 = (bi + 0.5) / bins;                   // bar centre around the ring
+        float fold = fract(bc01 - 0.25);                  // 0 at bottom, 0.5 at top
+        float fx   = 1.0 - abs(2.0 * fold - 1.0);         // 0 = lows (bottom), 1 = highs (top)
+
+        // ---- BAR HEIGHT from the master-normalized spectrum (separation) -
+        // pow keeps lows subtle in the build, drop makes them explode inward.
+        // BAR LENGTH: PER-BIN normalized so EVERY frequency scales to the centre
+        // equally — no bias toward the (naturally louder) lows. Divide each bin by
+        // its own slow max (.g of the peaks buffer): specN ~1 at this bin's peak.
+        float spec   = spectrum(fx);
+        float binMax = texture(peaks, vec2(fx, 0.5)).g;
+        float specN  = clamp(spec / max(binMax, norm_floor), 0.0, 1.2);
+        float h    = clamp(pow(specN, 0.8) * bar_gain * (0.9 + impact * 0.3), 0.0, 1.1);
+        float outer = 0.90;                                    // bars start at the rim
+        float inner = outer - h * 0.70;                        // grow INWARD toward the core
+        inner = max(inner, 0.20);                              // never cross the core
+
+        vec3 bc = hueOf(fx);
+
+        // ---- FILLED BAR body: bold, hard radial extent, hard sector edges -
+        float barRad = step(inner, r) * step(r, outer);
+        float bar    = barRad * gap;
+        // a radial gradient inside the bar: brighter toward the hot inner tip
+        float grad   = mix(0.55, 1.0, clamp((outer - r) / max(outer - inner, 1e-3), 0.0, 1.0));
+        // brightness keeps low levels subtle (pow curve) and slams on drop
+        col += bc * bar * grad * (0.6 + pow(specN, 1.4) * 2.6 + impact * 1.6);
+
+        // ---- HOT GLARE at the inner tip where the bar ends ---------------
+        // the tip is the loudest point of each bar; on the drop it GLARES so
+        // the inward slam reads as N distinct hot points, not a central blob.
+        float tipGlow = glow(abs(r - inner) + 2e-3, 0.0045, 1.7);
+        col += bc * tipGlow * gap * (0.5 + pow(specN, 1.3) * 3.0 + beatflash * 3.2);
+        // SILVER-hot core of the tip — only flashes on a strong on-beat kick
+        // (G nudged below R & B so chroma-split fringes lean violet, not green)
+        col += vec3(2.0, 1.85, 2.3) * tipGlow * gap * (pow(specN, 2.4) * 0.22 + beatflash * 1.0) * (0.35 + beatflash * 1.9);
+
+        // ---- PEAK-HOLD CAP arc: thin bright held marker, falls slowly ----
+        float pk      = texture(peaks, vec2(fx, 0.5)).r;   // held bar height
+        float pkInner = max(outer - pk * 0.70, 0.20);      // held inward position
+        float cap     = glow(abs(r - pkInner) + 1.3e-3, 0.0026, 1.8);
+        // peak-hold caps glare SILVER (cool metallic), tinted toward the bar colour
+        col += mix(vec3(1.85, 1.95, 2.25), bc, 0.30) * cap * gap * (0.7 + beatflash * 2.2);
+
+        // ---- DROP DETONATION: a TIGHT warm central core-burst (no full wash)
+        // leans on the beatflash PULSE (sharp on-beat punch) so it doesn't sustain into a
+        // fog through the whole drop; VERY steep falloff keeps the inward bar
+        // tips legible (the bars stay the hero, the burst is just the accent).
+        float flash = beatflash;
+        // TIGHT central core-burst in hot MAGENTA on the drop
+        col += vec3(3.0, 0.12, 1.4) * flash * smoothstep(0.20, 0.0, r) * 1.1;
+        // a hard expanding SILVER SHOCK RING punched outward on each loud beat
+        // (G held just below R & B so chroma-split fringes stay violet, not green)
+        float swR   = 0.18 + beatflash * 0.74;
+        col += vec3(2.7, 2.4, 3.0) * glow(abs(r - swR) + 2e-3, 0.005, 1.7)
+             * beatflash * 1.6;
+
+        // ---- CALM FOCAL CORE: pulsing ring reading sub/overall level -----
+        vec2 sp   = rot(p, coreang);
+        float coreR = 0.115 + core * 0.03 + beatflash * 0.02;
+        float cd   = sdRing(sp, coreR, 0.006);
+        // BLOOD-RED low-band core, jittered a touch per kick (coreseed) so the
+        // focal point flickers between deep blood red and arterial crimson each hit
+        vec3 chot  = mix(vec3(2.6, 0.05, 0.10), vec3(3.4, 0.10, 0.30), coreseed);
+        col += chot * (stroke(cd, 0.003) * 1.4 + glow(cd + 1e-3, 0.005, 1.9))
+             * (0.5 + core * 1.6 + beatflash * 1.3);
+        // inner pulse disc breathing with the sub - TIGHT so it stays a focus
+        col += chot * glow(length(sp) + 9e-3, 0.0035, 2.1) * (0.08 + core * 1.1 + impact * 0.6);
+        // razor MAGENTA-SILVER flash at the exact core — only on a strong on-beat
+        // kick. G held below R & B so chroma-split fringes read violet, not green.
+        col += vec3(2.3, 1.7, 2.5) * glow(length(sp) + 8e-3, 0.004, 2.2) * beatflash * 1.4;
+
+        // ---- OSCILLOSCOPE wave wrapped just inside the core ring ---------
+        // a SILVER trace orbiting the blood-red core - the analyzer's "live signal"
+        float wph  = a01;
+        float wamp = wave(fract(wph * 2.0 + wtime * 0.03));
+        float wr   = coreR * 0.74 + wamp * 0.024 * (0.4 + overall * 1.6);
+        col += vec3(1.85, 1.95, 2.25) * glow(abs(length(sp) - wr) + 1e-3, 0.0024, 1.6)
+             * (0.30 + punch * 0.8 + overall * 0.5);
+
+        // dark void at the very centre + outer falloff -> deep blacks
+        col *= smoothstep(0.01, 0.04, r);
+        col *= smoothstep(1.6, 0.55, r) + 0.03;
+
+        return vec4(col, 1.0);
+    }
+  """
+}
+
+# =====================================================================
+# PARTICLES: spectral motes - ambient inward drift, burst OUTWARD from
+#   the core on the drop & kicks, tinted by their angular (frequency) home.
+# =====================================================================
+particles motes {
+  count: 49152
+  target: scene
+  blend: add
+  shape: spark
+  # dense baseline + violent burst on the drop and every kick
+  spawn: 900 + overall * 5000 + kick * 30000 + impact * 36000
+  life:  0.7 + rnd * 1.6
+  # EMITTERS: 22 discrete points at the RIM. Each particle quantizes rnd to one
+  # emitter and uses the SAME emitter angle in pos AND vel, born AT the rim and
+  # STREAMING INWARD toward the focal core — the analyzer's energy converging in,
+  # with the emitter sources visible around the rim (not a uniform cloud).
+  # POINT source (zero emission radius) at the rim; rnd3 only varies launch SPEED
+  # so particles string out along the inward ray.
+  pos:   dir((floor(rnd * 22.0) + 0.5) / 22.0 * 6.2831853) * 0.86
+  # stream INWARD (negative radial), pulsing on kicks; the drop blasts a touch harder
+  vel:   -dir((floor(rnd * 22.0) + 0.5) / 22.0 * 6.2831853) * (0.35 + iBassFlux * 0.5 + impact * 0.4) * (0.5 + rnd3 * 0.8)
+  # inward pull + WIND NOISE whose strength grows with distance travelled from the
+  # rim source, so streams leave the rim clean and fray into chaos toward the core.
+  acc:   -(pos / max(length(pos), 0.05)) * (0.4 + impact * 0.6) + curl(pos * 3.2 + iTime * 0.25) * (2.5 * clamp(0.86 - length(pos), 0.0, 1.0))
+  drag:  0.9
+  size:  0.0028 * (1.0 - t01 * 0.5)
+  # colour by angular home, MIRRORED to match the ring's satanic ramp (bass at
+  # bottom blood red -> highs at top silver), via the shared satanRamp inlined
+  color: vec4(mix(mix(mix(mix(vec3(2.6,0.05,0.10), vec3(3.4,0.07,0.30), clamp(pow(1.0 - abs(2.0 * fract(atan(pos.y, pos.x) / 6.2831853 + 0.25) - 1.0), 0.85) * 4.0, 0.0, 1.0)), vec3(3.0,0.10,1.30), clamp(pow(1.0 - abs(2.0 * fract(atan(pos.y, pos.x) / 6.2831853 + 0.25) - 1.0), 0.85) * 4.0 - 1.0, 0.0, 1.0)), vec3(1.5,0.10,2.60), clamp(pow(1.0 - abs(2.0 * fract(atan(pos.y, pos.x) / 6.2831853 + 0.25) - 1.0), 0.85) * 4.0 - 2.0, 0.0, 1.0)), vec3(1.9,1.95,2.25), clamp(pow(1.0 - abs(2.0 * fract(atan(pos.y, pos.x) / 6.2831853 + 0.25) - 1.0), 0.85) * 4.0 - 3.0, 0.0, 1.0)) * (0.5 + punch * 1.2 + impact * 1.6) * (1.0 - t01), 1.0 - t01)
+}
+
+# =====================================================================
+# PASS: radial feedback - bars smear gently inward, ghosts cool to violet
+# =====================================================================
+pass feedback {
+  target: trail
+  blend: none
+  inputs: self, scene
+  shader: """
+    vec4 render(vec2 uv) {
+        vec2 p = cuv(uv);
+        p = rot(p, 0.006 + punch * 0.018);     // gentle rotational smear
+        p *= 1.018 + impact * 0.016;           // trails fall inward fast; drop nudges
+        vec2 z = p / vec2(iAspect, 1.0) * 0.5 + 0.5;
+        // per-channel decay (faster, so shock ghosts don't pile into concentric
+        // echoes and the discrete bars stay the hero); cool toward violet w/ age
+        vec3 fb = texture(self_tex, z).rgb * 0.80 * vec3(0.93, 0.88, 1.0);
+        // trails die near the centre so the core zone stays BLACK
+        fb *= smoothstep(0.03, 0.20, length(cuv(uv)));
+        // inject ONLY the brightest crests (bar tips/caps) so the soft core &
+        // shock ring never accumulate into a stack of concentric ghost rings
+        vec3 s = texture(scene, uv).rgb;
+        fb += max(s - 1.3, vec3(0.0)) * 0.18;
+        fb = min(fb, vec3(2.5));               // stop HDR runaway
+        return vec4(fb, 1.0);
+    }
+  """
+}
+
+# =====================================================================
+# BLOOM: two-pass gaussian at quarter res (sources the scene crests)
+# =====================================================================
+pass bloom_h {
+  target: bloomA
+  blend: none
+  inputs: scene
+  shader: """
+    // threshold prefilter: only genuinely hot tips/caps/flash bloom, so the
+    // soft core glow & shock ring never accumulate into a white fog disc.
+    vec4 render(vec2 uv) {
+        vec4 c = blur9(scene, uv, vec2(1.0, 0.0) / iRes);
+        vec3 b = max(c.rgb - 1.8, vec3(0.0));
+        return vec4(b, 1.0);
+    }
+  """
+}
+pass bloom_v {
+  target: bloomB
+  blend: none
+  inputs: bloomA
+  shader: """
+    vec4 render(vec2 uv) { return blur9(bloomA, uv, vec2(0.0, 1.0) / iRes); }
+  """
+}
+
+# =====================================================================
+# IMAGE: composite + SUBTLE glitch post (echoes hyperglitch, dialed down)
+#   color aberration + shake both scale with drop + kick (user asked).
+# =====================================================================
+image {
+  inputs: scene, trail, bloomB
+  shader: """
+    vec3 comp(vec2 uv) {
+        return texture(scene, uv).rgb + texture(trail, uv).rgb * 0.45;
+    }
+
+    vec4 render(vec2 uv) {
+        // ---- SHAKE: a firm jolt on each loud on-beat kick, none between ----
+        vec2 suv = uv + shake(beatflash * 0.010, iTime);
+
+        // ---- SUBTLE datamosh row-tear: rare, tightly gated to onsets/drop -
+        vec2 guv = suv;
+        float ga = (glitch * 0.5 + impact * 0.4) * fullness;   // tear magnitude scales with low-weighted spectrum fullness
+        if (ga > 0.02) {
+            float row = floor(guv.y * 24.0);
+            float hr  = hash21(vec2(row, floor(gseed * 911.0)));
+            float sel = step(0.72, hash21(vec2(row * 1.7 + 3.1, gseed * 531.0)));
+            guv.x += (hr - 0.5) * ga * 0.10 * sel;         // small amplitude
+        }
+
+        // ---- COLOR ABERRATION: gentle baseline + a kick-locked pulse ------
+        float ca = 0.0010 + beatflash * 0.006;
+        vec3 col;
+        col.r = comp(guv + vec2(ca, 0.0)).r;
+        col.g = comp(guv).g;
+        col.b = comp(guv - vec2(ca, ca * 0.5)).b;
+
+        // bloom pulses with the kick flash so the caps glare on the beat
+        col += texture(bloomB, guv).rgb * (bloom_amt * (1.0 + beatflash * 0.8));
+
+        // ---- tonemap, then a RARE inverted flash every 16th kick ----------
+        col = aces(col * exposure);
+        // rare invert: every 16th kick (not 8th) - occasional corruption
+        col = mix(col, (vec3(1.0) - col) * vec3(0.7, 0.85, 1.0), step(0.5, invflash));
+
+        // ---- scanlines + vignette + light grain + black crush ------------
+        col *= 0.90 + 0.10 * sin(uv.y * iRes.y * 3.14159265);
+        col *= vignette(uv, 0.40);
+        col += (grain(uv * iRes, iTime) - 0.5) * 0.035;
+        col = max(col - 0.012, vec3(0.0));     // blacks stay DEEP
+
+        return vec4(col, 1.0);
+    }
+  """
+}

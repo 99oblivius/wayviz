@@ -1,0 +1,356 @@
+meta {
+  name: "Resonode"
+  author: "wayviz"
+  description: "Radial spectrum analyzer wrapped into a kaleidoscope - ANGLE encodes frequency. A vampiric fuchsia neon flower: the low-frequency wedge owns a fat BLOOD-RED sector that erupts on kicks while highs bloom as cool SILVER-VIOLET needles; the wheel sweeps band-by-band CRIMSON -> hot MAGENTA -> neon VIOLET on deep black, so the color ring literally IS the frequency axis. Spectrogram history streams radially outward, a SILVER sub-pumped sigil hub implodes on the low end, magenta kick shockwaves slam outward. Minimal glitch - the energy is all music-reactive geometry."
+}
+
+# =====================================================================
+# PARAMS - live knobs
+# =====================================================================
+param low_dom     = 1.0  min 0.0 max 2.0    # how violently the sub/bass wedge dominates
+param spike_len   = 1.0  min 0.3 max 2.0    # length of the radial spectrum spikes
+param bloom_amt   = 0.7  min 0.0 max 3.0    # bloom mix into final image
+param exposure    = 1.05 min 0.3 max 3.0    # pre-tonemap gain
+param hit_floor   = 0.10 min 0.0 max 0.5    # min loudness for the HARD kick (shake/rings/shape-swap)
+
+# =====================================================================
+# SIGNALS - the nervous system
+# =====================================================================
+
+# --- THE KICK: debounced low transient + violent percussive slam ---------
+signal kick    = trigger(bassflux, 1.1, 0.14)   # debounced kick detector
+signal slam    = env(kick, 0.16)                 # hard percussive slam (shockwave)
+signal punch   = env(kick, 0.30)                 # fatter body of the hit
+signal strobe  = env(kick, 0.05)                 # razor-short core flash
+
+# --- THE HARD KICK: only genuinely STRONG low hits. A much higher bassflux
+#     threshold + longer refractory than `kick`, AND an absolute-loudness gate
+#     (pre-AGC rawrms — the normalized bands read high even in quiet passages),
+#     so the screen SHAKE, the shockwave RINGS / implosion zoom, and the
+#     kaleidoscope SHAPE-SWAPS + hub re-angling fire only on strong signals
+#     instead of every little low transient. `kick`/`slam` still drive the
+#     spectrum bars + low wedge so the analyzer stays fully reactive.
+signal lowloud  = smooth(rawrms, 0.004, 0.06)
+signal hardkick = trigger(bassflux, 1.7, 0.22) * step(hit_floor, lowloud)
+signal bigslam  = env(hardkick, 0.16)            # shockwave / shake / zoom envelope
+
+# --- LOW END envelopes: separate, smoothed, DOMINANT ---------------------
+signal subenv  = smooth(sub, 0.02, 0.22)         # sustained sub heave (20-60Hz)
+signal bassenv = smooth(bass, 0.025, 0.18)       # sustained bass body (60-250Hz)
+signal lowpow  = (subenv * 1.3 + bassenv) * low_dom   # combined low-end power
+
+# --- PER-BAND smooths: every band its own signal, color-coded later ------
+signal e_lomid = smooth(lowmid, 0.03, 0.14)      # 250-500Hz
+signal e_mid   = smooth(mid, 0.03, 0.13)         # 500-2k  (hot magenta zone)
+signal e_himid = smooth(highmid, 0.03, 0.11)     # 2-4k
+signal e_pres  = smooth(presence, 0.025, 0.10)   # 4-8k
+signal e_air   = smooth(air, 0.02, 0.09)         # 8-16k   (silver-violet needle zone)
+signal sparkle = e_pres + e_air                  # high-freq detail drive
+
+# --- LATCHED per-kick: hub snaps to a new angle each kick ----------------
+signal hubang  = latch(hardkick, rand()) * tau   # sigil angle snaps on a HARD kick only
+signal hubseed = latch(hardkick, rand())         # palette jitter on a hard kick
+
+# --- audio-warped clocks + slow phrase drift -----------------------------
+signal wtime   = accum(0.30 + lowpow * 1.6 + slam * 3.0)   # bass-warped time
+signal spin    = accum(0.03 + e_mid * 0.10)                # accumulated wheel spin
+signal drift   = accum(0.014)                              # slow palette drift
+
+# --- BEAT-STEPPED kaleidoscope fold count (jumps every 4 kicks) ----------
+signal folds   = 5 + counter(everyn(hardkick, 4), 4)   # shape steps every 4 HARD kicks only
+
+# =====================================================================
+# BUFFERS - HDR throughout
+# =====================================================================
+buffer scene  { format: rgba16f }                      # HDR analyzer + particles
+buffer trail  { format: rgba16f  persistent: true }    # radial spectrogram smear
+buffer bloomA { scale: 0.25  format: rgba16f }
+buffer bloomB { scale: 0.25  format: rgba16f }
+
+# =====================================================================
+# ANGLE = FREQUENCY (the core idea, see the wheel pass):
+#   af in [0,1] = the frequency axis read off the angle. 0 = straight down
+#   (sub/bass, the fat dominant BLOOD-RED wedge), sweeping up BOTH sides (left/right
+#   mirror = symmetric flower) through crimson/magenta/violet to silver at the top
+#   (the high-frequency needles). freqOf(af) -> spectrum coordinate (warped so
+#   the lows own a fat wedge); hueOf(af) -> band hue (crimson->magenta->violet->silver).
+#   So the color of the wheel literally IS the frequency axis.
+# =====================================================================
+
+# =====================================================================
+# PASS: the radial spectrum analyzer wheel
+# =====================================================================
+pass wheel {
+  target: scene
+  blend: none
+  shader: """
+    // fraction of the wheel owned by the dominant low (sub+bass) wedge
+    #define LOWFRAC 0.32
+    // number of discrete spectrum bars across the half-wheel (the left/right
+    // mirror reflects them, so ~2x this appear around the full ring)
+    #define NBARS 24.0
+
+    // map a warped-angle af in [0,1) -> spectrum x in [0,1] (log-freq)
+    float freqOf(float af) {
+        // low wedge (0..LOWFRAC) -> spectrum 0..0.16 (sub+bass)
+        // rest      (LOWFRAC..1) -> spectrum 0.16..1.0 (lowmid..air)
+        float lo = smoothstep(0.0, LOWFRAC, af) * 0.16;
+        float hi = (af - LOWFRAC) / (1.0 - LOWFRAC) * 0.84 + 0.16;
+        return af < LOWFRAC ? lo : hi;
+    }
+    // shared VAMPIRIC frequency ramp: deep blood red -> arterial crimson ->
+    // hot magenta -> neon violet -> cool silver. low=blood/crimson, high=silver.
+    vec3 satanRamp(float t) {            // 0 = low freq .. 1 = high freq
+        t = clamp(t, 0.0, 1.0) * 4.0;
+        vec3 c0 = vec3(2.6, 0.05, 0.10);    // deep BLOOD RED
+        vec3 c1 = vec3(3.4, 0.07, 0.30);    // arterial CRIMSON
+        vec3 c2 = vec3(3.0, 0.10, 1.30);    // hot MAGENTA
+        vec3 c3 = vec3(1.5, 0.10, 2.60);    // neon VIOLET
+        vec3 c4 = vec3(1.9, 1.95, 2.25);    // cool SILVER
+        if (t < 1.0) return mix(c0, c1, t);
+        if (t < 2.0) return mix(c1, c2, t - 1.0);
+        if (t < 3.0) return mix(c2, c3, t - 2.0);
+        return mix(c3, c4, t - 3.0);
+    }
+    // band-by-band hue around the wheel: low=BLOOD RED/CRIMSON -> hot MAGENTA
+    // at mids -> neon VIOLET -> cool SILVER at the high-freq angles. FREQ AXIS.
+    // af in [0,1): 0=blood red, ~.30 crimson, ~.55 magenta, ~.80 violet, 1=silver
+    vec3 hueOf(float af) {
+        return satanRamp(af);
+    }
+    // discrete bar amplitude at warped angle af (quantized so bars are
+    // distinct with black gaps between them)
+    float barAmp(float af) {
+        float bi = floor(af * NBARS);                 // bar index
+        float ac = (bi + 0.5) / NBARS;                // bar center angle
+        float spx = freqOf(ac);
+        float sg  = spectrum(spx) * 1.4;
+        // dominant low wedge reads sub+bass uniforms HARD
+        float lw  = smoothstep(LOWFRAC, 0.0, ac);     // 1 at angle 0
+        sg += lw * (iSub * 2.2 + iBass * 1.3) * low_dom;
+        return sg;
+    }
+
+    vec4 render(vec2 uv) {
+        vec2 p = cuv(uv);
+
+        // sub-bass shockwave zoom - the whole frame IMPLODES then heaves;
+        // only a HARD kick punches the scale-up, so it doesn't pulse constantly
+        p /= 1.0 + bigslam * 0.16 + subenv * 0.04;
+        float r0 = length(p);
+
+        // phrase-scale wheel spin
+        vec2 q = rot(p, spin * 0.30);
+
+        // FREQUENCY = ANGLE: the full spectrum wraps the FULL circle once.
+        // We MIRROR the circle left/right (a 2-fold kaleidoscope by hand) so
+        // it stays a symmetric flower while every band keeps a fixed angular
+        // home. af in [0,1]: 0 = bottom (low/blood-red), sweeping up both sides
+        // through magenta/violet to the top (high/silver). The fat LOW wedge sits
+        // at the bottom because af=0 points straight down.
+        float af  = abs(atan(q.x, -q.y)) / 3.14159265;   // 0 down(low) -> 1 up(high)
+        float rad = length(q);
+
+        vec3 col = vec3(0.0);
+
+        float hubR = 0.13 + subenv * 0.04 + slam * 0.03;
+
+        // ---- discrete bar geometry: which bar, position within it -------
+        float bf  = fract(af * NBARS);             // 0..1 across the bar
+        float bi  = floor(af * NBARS);
+        float ac  = (bi + 0.5) / NBARS;            // bar center angle
+        // gap mask: thin in high bands (needles), fat in low wedge (bars)
+        float lwedge = smoothstep(LOWFRAC, 0.0, ac);          // 1 in low wedge
+        float halfw  = mix(0.16, 0.40, lwedge);    // bar half-width fraction
+        float barmask = smoothstep(halfw, halfw - 0.07, abs(bf - 0.5));
+
+        // ---- RADIAL SPECTRUM SPIKES: amplitude pushes outward from hub ---
+        // low wedge bars are LONGEST (dominant), high needles short but the
+        // baseline keeps every band lit so the FULL color ring always reads.
+        float amp  = barAmp(af);
+        float baseReach = mix(0.11, 0.05, ac);        // low bars reach further
+        float reach = baseReach + amp * 0.50 * spike_len * mix(1.7, 0.7, ac);
+        float tipR  = hubR + reach;
+        float spike = smoothstep(tipR, tipR - 0.012, rad)        // outer tip
+                    * smoothstep(hubR - 0.01, hubR + 0.015, rad); // inner root
+        vec3 bandcol = hueOf(ac);
+        // baseline structural glow keeps the band's COLOR legible even when
+        // quiet, so the hue-by-frequency wheel always reads (highs lit more)
+        float baseLit = mix(0.30, 0.55, ac);
+        col += bandcol * spike * barmask * (baseLit + amp * 1.5);
+        // hot tip cap erupting outward (only where a bar exists)
+        col += bandcol * barmask * glow(abs(rad - tipR) + 3e-3, 0.004, 1.5)
+             * (0.30 + amp * 1.1 + slam * lwedge * 1.6);
+
+        // ---- SPECTROGRAM HISTORY streaming radially outward from hub ----
+        // each band's PAST audio streams away from its spike, tinted by its
+        // own freq hue - a radial spectrogram trailing into the dark
+        float age = clamp((rad - tipR) / 1.1, 0.0, 1.0);   // outer = older
+        float spx = freqOf(ac);
+        float sg  = spectrogram(spx, age);
+        sg = pow(max(sg - 0.05, 0.0) * 1.5, 1.8);
+        col += hueOf(ac) * sg * barmask * (0.8 + punch * 1.0)
+             * smoothstep(tipR, tipR + 0.04, rad)            // begin past tip
+             * smoothstep(1.55, 0.65, rad);                  // edge falloff
+
+        // ---- the dominant LOW WEDGE: GIANT red bars ERUPTING on kicks ----
+        // the slam adds a violent extra reach so the low bars slam outward,
+        // but the reach is capped so it never blows past the colored ring
+        float lowspike = lwedge * (subenv * 1.3 + bassenv + slam * 1.4) * low_dom;
+        float lowReach = hubR + min(lowspike * 0.6 * spike_len, 0.62);
+        col += vec3(2.8, 0.06, 0.12) * barmask
+             * smoothstep(lowReach, lowReach - 0.02, rad)
+             * smoothstep(hubR - 0.01, hubR + 0.02, rad)
+             * (0.5 + slam * 3.0);
+
+        // ---- KICK SHOCKWAVE: bright ring SLAMMING outward from the hub ---
+        // expanding annulus, fades as it travels - a physical concussion.
+        // a second slower ring gives the slam a thick double-pulse wall.
+        float swR  = hubR + bigslam * 1.4;                   // travels out fast
+        float swR2 = hubR + bigslam * 0.8;
+        col += vec3(3.0, 0.12, 1.4) * glow(abs(rad - swR) + 2e-3, 0.007, 1.4) * bigslam * 2.0;
+        col += vec3(3.4, 0.10, 0.30) * glow(abs(rad - swR2) + 2e-3, 0.005, 1.5) * bigslam * 1.5;
+
+        // ---- OSCILLOSCOPE RING: raw waveform wrapped just outside the hub
+        // (the wave wobbles the ring radius - instantaneous signal detail)
+        float wph  = atan(q.y, q.x) / 6.2831853 + 0.5;       // [0,1] around
+        float wamp = wave(fract(wph * 2.0 + wtime * 0.03));
+        float wr   = hubR * 1.30 + wamp * 0.025 * (0.4 + e_mid * 1.5 + sparkle * 1.0);
+        col += hueOf(af) * glow(abs(rad - wr) + 1e-3, 0.0025, 1.6)
+             * (0.12 + punch * 0.5);
+
+        // ---- CENTRAL SIGIL HUB: pumps with sub, snaps to latched angle --
+        vec2 sp = rot(p, hubang);
+        float hsz = hubR * (0.85 + subenv * 0.35 + slam * 0.25);
+        float s1 = stroke(sdNgon(sp, hsz, folds), 0.004);
+        float s2 = stroke(sdNgon(rot(sp, 3.14159265), hsz * 0.58, folds), 0.003);
+        float s3 = stroke(sdCircle(sp, hsz * 1.16), 0.0015);
+        vec3 hub = vec3(1.85, 1.95, 2.25);                   // cool SILVER sigil
+        col += hub * s1 * (1.0 + subenv * 1.6 + slam * 2.5);
+        col += hub * 0.55 * s2 * (0.6 + bassenv * 1.6);
+        col += vec3(1.9, 2.0, 2.3) * s3 * (0.25 + slam * 1.5);
+        // hub core glow that pulses with sub (brightest on the low hit) -
+        // kept TIGHT so it does not wash the colored wheel; tinted toward
+        // hot MAGENTA so the SILVER sigil sits on a fuchsia heart on hits
+        col += vec3(3.0, 0.12, 1.4) * glow(length(sp) + 9e-3, 0.004, 2.0)
+             * (0.10 + subenv * 1.3 + slam * 1.8);
+
+        // dark void hole at very center keeps blacks deep
+        col *= smoothstep(0.015, 0.05, r0);
+        // gentle outer falloff so corners go truly black
+        col *= smoothstep(1.7, 0.5, r0) + 0.04;
+
+        return vec4(col, 1.0);
+    }
+  """
+}
+
+# =====================================================================
+# PARTICLES: orbiting swarm, tinted by the angular (frequency) zone
+# =====================================================================
+particles swarm {
+  count: 49152
+  target: scene
+  blend: add
+  shape: glow
+  spawn: 1200 + sparkle * 8000 + kick * 40000     # dense + kick bursts
+  life:  0.9 + rnd * 1.4
+  # EMITTERS: 16 discrete points around the hub. Each particle quantizes rnd to
+  # one emitter and uses the SAME emitter angle in pos AND vel, so it is born AT
+  # its emitter and STREAMS OUTWARD along that ray — you SEE the emitters with
+  # energy jetting from each (not a uniform cloud).
+  # POINT source (zero emission radius) - born exactly at the emitter; rnd3 only
+  # varies the launch SPEED so particles string out along the ray.
+  pos:   dir((floor(rnd * 16.0) + 0.5) / 16.0 * 6.2831853) * 0.17
+  vel:   dir((floor(rnd * 16.0) + 0.5) / 16.0 * 6.2831853) * (0.45 + iBassFlux * 0.6 + e_mid * 0.5) * (0.5 + rnd3 * 0.8)
+  # outward push + WIND NOISE whose strength grows with distance from the source,
+  # so each stream leaves the emitter clean and frays into chaos further out.
+  acc:   (pos / max(length(pos), 0.05)) * (0.8 - length(pos)) * 1.5 + curl(pos * 3.2 + iTime * 0.30) * (2.5 * clamp(length(pos) - 0.17, 0.0, 1.0))
+  drag:  0.85
+  size:  0.0030 * (1.0 - t01 * 0.5)
+  color: vec4(mix(vec3(3.0, 0.12, 1.4), vec3(1.4, 0.10, 2.6), fract(atan(pos.y, pos.x) / 6.2831853 + 1.0)) * (0.5 + punch * 1.2 + slam * 1.5) * (1.0 - t01), 1.0 - t01)
+}
+
+# =====================================================================
+# PASS: radial spectrogram feedback - history streams outward & fades
+# =====================================================================
+pass feedback {
+  target: trail
+  blend: none
+  inputs: self, scene
+  shader: """
+    vec4 render(vec2 uv) {
+        vec2 p = cuv(uv);
+        p = rot(p, 0.008 + slam * 0.020);     // gentle rotational smear
+        p *= 0.985 - slam * 0.020;            // zoom OUT: trails stream outward
+        vec2 z = p / vec2(iAspect, 1.0) * 0.5 + 0.5;
+        // per-channel decay: ghosts cool toward UV violet as they age
+        vec3 fb = texture(self_tex, z).rgb * 0.80 * vec3(0.94, 0.89, 1.0);
+        // trails die near the center so the hub zone stays BLACK
+        fb *= smoothstep(0.03, 0.20, length(cuv(uv)));
+        fb += texture(scene, uv).rgb * 0.32;
+        fb = min(fb, vec3(4.0));               // stop HDR runaway
+        return vec4(fb, 1.0);
+    }
+  """
+}
+
+# =====================================================================
+# BLOOM: two-pass gaussian at quarter res (sources trail = past+now)
+# =====================================================================
+pass bloom_h {
+  target: bloomA
+  blend: none
+  inputs: trail
+  shader: """
+    // bright-pass before blurring: only hot highlights bloom, so dim
+    // colored bars keep their own hue instead of smearing into warm haze
+    vec4 render(vec2 uv) {
+        vec4 b = blur9(trail, uv, vec2(1.0, 0.0) / iRes);
+        float l = luma(b.rgb);
+        return b * smoothstep(0.5, 1.2, l);
+    }
+  """
+}
+pass bloom_v {
+  target: bloomB
+  blend: none
+  inputs: bloomA
+  shader: """
+    vec4 render(vec2 uv) { return blur9(bloomA, uv, vec2(0.0, 1.0) / iRes); }
+  """
+}
+
+# =====================================================================
+# IMAGE: composite + MINIMAL glitch (subtle kick chromab + scanline finish)
+# =====================================================================
+image {
+  inputs: scene, trail, bloomB
+  shader: """
+    vec3 comp(vec2 uv) {
+        return texture(scene, uv).rgb + texture(trail, uv).rgb * 0.7;
+    }
+
+    vec4 render(vec2 uv) {
+        // screen-shake - only a HARD kick jolts the frame (no constant tremor)
+        vec2 suv = uv + shake(bigslam * 0.012, iTime);
+
+        // SUBTLE kick-scaled chromatic aberration only (no datamosh/invert)
+        float ca = 0.0010 + slam * 0.004;
+        vec3 col = chromab(scene, suv, ca) + texture(trail, suv).rgb * 0.7;
+
+        col += texture(bloomB, suv).rgb * bloom_amt;
+
+        // tonemap
+        col = aces(col * exposure);
+
+        // scanlines + vignette + light grain + black crush
+        col *= 0.92 + 0.08 * sin(uv.y * iRes.y * 3.14159265);
+        col *= vignette(uv, 0.40);
+        col += (grain(uv * iRes, iTime) - 0.5) * 0.040;
+        col = max(col - 0.012, vec3(0.0));     // blacks stay BLACK
+
+        return vec4(col, 1.0);
+    }
+  """
+}

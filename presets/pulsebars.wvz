@@ -1,0 +1,392 @@
+# ============================================================================
+# PULSEBARS — premium mirrored linear discrete-bar EQ
+#
+# A deep-black field with a horizontal center line. 96 discrete frequency
+# columns are laid out left->right by frequency via spectrum(x), each rising
+# from the center BOTH up and down (mirror) — a clean symmetric EQ wall, a
+# literal cityscape of frequency. Bars are bold quantized columns (the x axis
+# is floor()'d into bins) with a SILVER glare CAP at each tip and a slow-falling
+# PEAK-HOLD marker per bar (persistent buffer). A frequency->color gradient
+# runs across the width: deep BLOOD RED bass on the left, through CRIMSON and
+# MAGENTA at the mids, to cool SILVER air on the right — a vampiric, gothic
+# spectrum so frequency separation reads as blood, magenta and metal.
+#
+# DYNAMICS. Bar HEIGHTS come from spectrum(x)/band() (single master AGC) raised
+# to a pow() curve, so a dominant sub reads TALL while mids stay short — the
+# true frequency balance survives. Lows breathe gently during the build; on the
+# drop the bars surge, the caps glare and bloom, a soft reflective floor glow
+# blooms under the wall, sparks lift off the tallest bars, and chromab + shake
+# kick in — all gated by `drop`. A subtle glitch post (datamosh row-tear, hard
+# channel split, scanlines, grain, rare invert) punctuates without washing out.
+# ============================================================================
+
+meta {
+  name: "Pulsebars"
+  author: "wayviz"
+  description: "Mirrored linear discrete-bar EQ wall — 96 frequency columns rising up and down from a center line via spectrum(x), vampiric blood-red->magenta->silver gradient (gothic, metallic) on deep black, SILVER glare caps, deep-crimson center line, slow-fall peak-hold markers, reflective floor glow, blood-red->silver sparks lifting off the tallest bars on the drop. Heights from master-AGC spectrum so frequencies stay separated; flash/glare/shake/bloom gated by drop. Whisper-subtle glitch."
+}
+
+# =====================================================================
+# PARAMS — live knobs (hot-reload to tune)
+# =====================================================================
+param bars        = 96    min 32  max 128   # number of discrete frequency columns
+param bar_gain    = 1.0   min 0.3 max 2.5   # master bar-height scale
+param bloom_amt   = 0.85  min 0.0 max 3.0   # bloom mix into the final image
+param glitch_amt  = 0.55  min 0.0 max 1.5   # subtlety of the glitch post (low!)
+param flash_floor = 0.12  min 0.0 max 0.5   # min ABSOLUTE loudness (rawrms) for a flash;
+                                            # raise to flash only on the hardest hits
+
+# =====================================================================
+# SIGNALS — the nervous system
+# =====================================================================
+
+# --- BEAT timescale: debounced kick + percussive envelopes --------------
+signal kick   = trigger(bassflux, 1.25, 0.14)   # one debounced pulse per kick
+signal punch  = env(kick, 0.22)                 # percussive body envelope
+
+# --- BEAT FLASH: every white cap-glare / bloom / chroma / shake / invert flash
+#     fires ONLY on a strong, on-tempo, low-frequency kick. Three gates:
+#   (1) TEMPO — `beatedge` is the engine BEAT detector (a debounced bass-onset
+#       with a 0.25 s refractory), far more tempo-locked than a raw bassflux
+#       trigger, so flashes stop landing off the beat.
+#   (2) LOUDNESS — `loudgate` is built from `rawrms`, the PRE-AGC absolute level.
+#       (The normalized bands/sub read high even when the bass is quiet — that is
+#       exactly why a band()-based gate flashed during low-intensity audio.)
+#       Below `flash_floor` it is 0, so quiet builds/breakdowns never flash.
+#   (3) the flash is their product, enveloped sharply per beat.
+signal beatedge = trigger(beat, 0.5)                          # one pulse per detected beat
+signal lowloud  = smooth(rawrms, 0.004, 0.06)                 # fast ABSOLUTE loudness (pre-AGC)
+signal loudgate = smoothstep(flash_floor, flash_floor * 2.0, lowloud)
+signal beatflash = env(beatedge, 0.09) * loudgate            # sharp flash on each LOUD beat
+
+# --- INSTANT timescale: any-onset for the glitch language ---------------
+signal hit    = trigger(flux, 1.3, 0.10)        # any transient (snare/stab)
+signal glitch = env(hit, 0.12)                  # short gate for UV row-tear
+signal gseed  = latch(hit, rand())              # new tear pattern per onset
+
+# --- PER-HIT latched value: a fresh accent per kick ---------------------
+signal capseed = latch(kick, rand())            # per-kick cap shimmer / jitter
+
+# --- RARE event: 1-frame inverted flash, ONLY every 16th LOUD on-beat hit
+#     (never off the beat, never during quiet audio) ---------------------
+signal loudbeat = beatedge * step(0.5, loudgate)   # a beat that is also loud
+signal invflash = pulse(everyn(loudbeat, 16), 0.03)
+
+# --- MACRO-DYNAMICS: build->drop contrast gates all impact --------------
+# `impact` idles ~0 during steady/build sections, surges on the drop.
+signal impact = pow(clamp(drop, 0.0, 1.5), 1.3)   # the "make it HIT" signal
+signal slam   = smooth(impact, 0.004, 0.30)       # fast-attack, slow-release slam
+
+# --- SEPARATED levels from master-AGC band() (NOT the self-gained bands) -
+# These keep their TRUE relative loudness, so lows owning the frame reads big.
+# Pow-curved: subtle at low level, explosive when the band actually dominates.
+signal lows   = pow(band(30, 130), 2.0)           # sub/bass weight (floor glow drive)
+signal lomid  = pow(band(130, 500), 1.9)          # low-mid body
+signal energy = smooth(rms, 0.10, 0.50)           # slow phrase energy (low-level life)
+
+# --- PHRASE timescale: audio-warped clock + slow palette drift ----------
+signal wtime = accum(0.25 + lows * 1.4 + punch * 2.0)   # bass-warped glitch/seed clock
+signal drift = accumw(0.010 + energy * 0.02, 1.0)       # slow gradient drift
+
+# =====================================================================
+# BUFFERS
+# =====================================================================
+buffer scene  { format: rgba16f }                                   # HDR EQ wall + particles
+buffer peaks  { width: 256  height: 1  format: rgba32f             # persistent peak-hold (one texel per bar slot)
+                persistent: true  filter: nearest  wrap: clamp }
+buffer glowb  { format: rgba16f  persistent: true }                 # persistent reflective floor-glow smear
+buffer bloomA { scale: 0.25  format: rgba16f }
+buffer bloomB { scale: 0.25  format: rgba16f }
+
+# =====================================================================
+# PASS: PEAK-HOLD update (persistent) — one texel per bar bin.
+#   Each texel.r remembers that bar's tallest recent height and lets it
+#   fall slowly; texel.g remembers a per-hit shimmer seed so caps twinkle.
+#   Heights read from spectrum() (master AGC) -> frequencies stay separated.
+# =====================================================================
+pass peakhold {
+  target: peaks
+  blend: none
+  inputs: self
+  shader: """
+    // current discrete bar height for the bin at uv.x, matching the scene pass.
+    // The master-AGC spectrum peaks low (~0.12) and is bass-weighted, so we GAIN
+    // it linearly to spread [0..~0.15] into a full wall, then a gentle pow(0.85)
+    // lifts the quiet bins just enough to read WITHOUT flattening the bass->air
+    // separation (loud bass stays much taller than the near-silent air end).
+    // The drop multiplies the gain so bars SURGE upward (height, not brightness).
+    float barHeight(float bin, float n) {
+        float fx = (bin + 0.5) / n;                 // bin center -> normalized freq
+        float s  = spectrum(fx);                    // master-AGC, true relative weight
+        float h  = pow(s * (4.5 + slam * 7.0) * bar_gain, 0.85);
+        return clamp(h, 0.0, 0.92);                 // headroom under the frame edge
+    }
+    vec4 render(vec2 uv) {
+        float n   = clamp(floor(bars), 32.0, 128.0);
+        float bin = floor(uv.x * 256.0);            // texel index (0..255)
+        // only the first `n` texels are live bars; rest idle.
+        float now = (bin < n) ? barHeight(bin, n) : 0.0;
+        float fallrate = 0.55 + slam * 0.4;         // caps fall a touch faster on the drop
+        float prev = texture(self_tex, uv).r - iDt * fallrate;
+        float held = max(prev, now);
+        // per-bin shimmer seed: re-roll when this bar pushes a new peak
+        float pr   = texture(self_tex, uv).g;
+        float seed = (now >= prev) ? hash11(bin + floor(iTime * 7.0) + capseed * 131.0) : pr;
+        return vec4(held, seed, now, 1.0);
+    }
+  """
+}
+
+# =====================================================================
+# PASS: the EQ WALL (scene) — discrete mirrored columns + caps + peak markers
+# =====================================================================
+pass wall {
+  target: scene
+  blend: none
+  inputs: peaks
+  shader: """
+    #define TAU 6.2831853
+
+    // frequency -> colour gradient: deep BLOOD RED bass (left) -> cool SILVER air
+    // (right), shifting through crimson, magenta and neon violet. The vampiric
+    // satanic ramp — frequency still reads as a gradient, but stays in-theme.
+    // fx in [0,1] across the width; drift slowly animates the high end.
+    vec3 satanRamp(float t) {                // 0 = low freq .. 1 = high freq
+        t = clamp(t, 0.0, 1.0) * 4.0;
+        vec3 c0 = vec3(2.6, 0.05, 0.10);     // deep BLOOD RED
+        vec3 c1 = vec3(3.4, 0.07, 0.30);     // arterial CRIMSON
+        vec3 c2 = vec3(3.0, 0.10, 1.30);     // hot MAGENTA
+        vec3 c3 = vec3(1.5, 0.10, 2.60);     // neon VIOLET
+        vec3 c4 = vec3(1.9, 1.95, 2.25);     // cool SILVER
+        if (t < 1.0) return mix(c0, c1, t);
+        if (t < 2.0) return mix(c1, c2, t - 1.0);
+        if (t < 3.0) return mix(c2, c3, t - 2.0);
+        return mix(c3, c4, t - 3.0);
+    }
+    vec3 freqColor(float fx) {
+        vec3 c = satanRamp(fx);
+        // gentle hue drift across the spectrum, biggest at the silver end
+        return c * (0.9 + 0.1 * sin((fx * 4.0 + drift) * TAU));
+    }
+
+    vec4 render(vec2 uv) {
+        vec2 p = cuv(uv);                       // y in [-1,1], x in [-aspect,aspect]
+        float n  = clamp(floor(bars), 32.0, 128.0);
+
+        // normalized x across the full width -> frequency axis [0,1]
+        float fxc = clamp((p.x / iAspect) * 0.5 + 0.5, 0.0, 1.0);
+        // DISCRETE quantization: floor x into bins (bold columns, not a curve)
+        float bin  = floor(fxc * n);
+        float fx   = (bin + 0.5) / n;           // this bar's center frequency
+        float binu = (uv.x);                    // for peak texel lookup
+        float cellx = fract(fxc * n);           // 0..1 within the column
+        // column gap: leave a dark seam between bars (premium discrete look)
+        float colMask = smoothstep(0.06, 0.16, cellx) * smoothstep(0.94, 0.84, cellx);
+
+        // ---- bar height from master-AGC spectrum (FREQUENCY SEPARATION) ----
+        // GAIN the low-peaking, bass-weighted spectrum into a full wall, then a
+        // gentle pow(0.85) for visibility — bass reads TALL, air reads short.
+        float s = spectrum(fx);
+        // big gain => a real WALL during the build; drop surge => bars EXPLODE up.
+        // This is HEIGHT — brightness is kept tame so colour survives the drop.
+        float h = pow(s * (4.5 + slam * 7.0) * bar_gain, 0.85);
+        // a tiny silhouette floor so the cityscape always reads (deep, jagged)
+        h = max(h, 0.025 + 0.03 * s);
+        h = clamp(h, 0.0, 0.92);
+        // a hair of idle wobble so the wall is never perfectly static when quiet
+        h += 0.010 * sin((fx * 30.0 + wtime * 0.6) * TAU) * (0.4 + energy);
+
+        vec3 col = vec3(0.0);
+        vec3 fc  = freqColor(fx);
+
+        // ---- the MIRRORED bar: fill where |p.y| < h, both up and down ----
+        float ay   = abs(p.y);
+        float body = step(ay, h) * colMask;     // solid quantized column
+        float yr   = ay / max(h, 1e-3);         // 0 at center line, 1 at the tip
+        // vertical shading: bars are DARK at the base near the center line (so the
+        // shared center row never forms a continuous bright stripe) and brighten
+        // toward the tip. Brightness stays tame so colour survives the drop.
+        float vshade = 0.10 + 0.75 * pow(yr, 1.2);
+        col += fc * 0.42 * body * vshade * (0.8 + punch * 0.4 + slam * 0.5);
+
+        // ---- bright GLARE CAP at each bar's tip (top and bottom) ----
+        // TIGHT highlight band right at the tip — contained so dense caps don't
+        // merge into a white mass. CRITICAL: cap brightness scales with the bar's
+        // HEIGHT, so TALL bars earn a bright glare while short stubs stay dim —
+        // this stops the near-silent air end from fusing into a white stripe and
+        // concentrates the glare on the dominant (bass/low-mid) bars.
+        float tall = smoothstep(0.12, 0.55, h);          // 0 for stubs, 1 for tall bars
+        float capband = smoothstep(0.030 + slam * 0.012, 0.0, abs(ay - h)) * step(0.04, h);
+        float cap = capband * colMask;
+        // per-bar shimmer seed pulled from the peak buffer (G channel)
+        float shim = texture(peaks, vec2(binu, 0.5)).g;
+        // cap keeps the bar's frequency colour at rest, GLARES toward white-hot
+        // SILVER on the drop (cool, never warm).
+        vec3 capcol = mix(fc * 1.4, vec3(1.9, 2.0, 2.3), clamp(beatflash * 0.7, 0.0, 0.78)) * (0.85 + shim * 0.4);
+        col += capcol * cap * (0.4 + tall * (0.6 + beatflash * 3.0));
+        // a thin hot core line exactly at the tip — the glare seed for bloom; SLAMS
+        // on drop, but only on bars TALL enough to deserve it. White-hot SILVER.
+        col += mix(fc, vec3(1.9, 2.0, 2.3), 0.6) * smoothstep(0.010, 0.0, abs(ay - h)) * colMask
+             * step(0.04, h) * tall * (0.10 + beatflash * 5.0);
+
+        // ---- PEAK-HOLD marker: a thin bright line at the held height ----
+        float ph = texture(peaks, vec2(binu, 0.5)).r;
+        float pseed = texture(peaks, vec2(binu, 0.5)).g;
+        float pmark = smoothstep(0.010, 0.0, abs(ay - ph)) * colMask * step(0.02, ph);
+        // peak-hold caps glare cool SILVER, tinted faintly by the bar's freq colour.
+        col += mix(vec3(1.85, 1.95, 2.25), fc, 0.4) * pmark * (1.2 + pseed * 0.8);
+
+        // ---- center line: a whisper-faint deep CRIMSON seam the wall rises from ----
+        // kept dim & NON-blooming so the shared base never reads as a white beam.
+        col += vec3(0.34, 0.04, 0.10) * smoothstep(0.008, 0.0, ay) * (0.15 + beatflash * 0.4);
+
+        // ---- soft per-bar base glow so silent columns still read (deep) ----
+        col += fc * 0.05 * colMask * smoothstep(0.20, 0.0, ay) * (0.3 + lows);
+
+        // soft falloff above the tallest possible bar so the field goes pure black
+        col *= smoothstep(0.99, 0.90, ay);
+
+        return vec4(col, 1.0);
+    }
+  """
+}
+
+# =====================================================================
+# PARTICLES: SPARKS lift off the TALLEST bars on the drop.
+#   Spawn rate tied to drop; each spark seeds at a random bar's x, and is
+#   pushed UP from the tip with a probability weighted by that bar's height
+#   (tall bars throw more sparks). Ambient drift keeps a few alive always.
+# =====================================================================
+particles sparks {
+  count: 16384
+  target: scene
+  blend: add
+  shape: spark
+  # idle trickle + a violent burst on the drop (impact-gated) + kick accents
+  spawn: 60 + impact * 14000 + kick * 3000
+  life:  0.5 + rnd * 1.1
+  # seed at a random bar's x along the wall; compute THAT bar's height inline
+  # from spectrum() (the master-AGC source, available in particle GLSL too) so
+  # the spark launches from its actual tip (top or bottom). Tall bars => tall pos.
+  pos:   vec2((rnd - 0.5) * 2.0 * iAspect, (step(0.5, rnd2) * 2.0 - 1.0) * clamp(pow(spectrum(rnd) * (4.5 + slam * 7.0) * bar_gain, 0.85), 0.0, 0.92))
+  # tall bars throw sparks faster; they shoot away from the center line.
+  vel:   vec2((rnd3 - 0.5) * 0.5, sign(pos.y + 1e-4) * (0.4 + spectrum(rnd) * 6.0 + iDrop * 1.2) * (0.5 + rnd4))
+  # gravity back toward the wall + a little curl turbulence
+  acc:   vec2(0.0, -sign(pos.y) * (0.6 + iDrop * 0.8)) + curl(pos * 2.0 + iTime * 0.4) * 0.5
+  drag:  1.4
+  size:  0.0045 * (1.0 - t01 * 0.6)
+  # colour by x position so sparks inherit the freq gradient: BLOOD RED left -> SILVER right
+  color: vec4(mix(vec3(2.8, 0.06, 0.12), vec3(1.9, 1.95, 2.25), clamp(pos.x / iAspect * 0.5 + 0.5, 0.0, 1.0)) * (0.7 + punch * 1.4) * (1.0 - t01), 1.0 - t01)
+}
+
+# =====================================================================
+# PASS: REFLECTIVE FLOOR GLOW — persistent smear mirrored under the wall.
+#   Reads the scene's lower half, blurs/decays it into a soft pooled glow
+#   beneath the center line; surges on the drop (lows-driven).
+# =====================================================================
+pass floorglow {
+  target: glowb
+  blend: none
+  inputs: self, scene
+  shader: """
+    vec4 render(vec2 uv) {
+        // A soft colour-keeping UNDERGLOW pooled in the BOTTOM band of the frame
+        // (uv.y < ~0.16) — like the wall's light reflecting off a glossy floor
+        // well below it. We sample the wall's DOWNWARD bar tips (the lower span of
+        // the mirror, around uv.y 0.16..0.40) and pool them at the base, dim and
+        // colour-keyed so it reads as a glow, NOT a second mirror over the bars.
+        float band = smoothstep(0.16, 0.0, uv.y);        // only the bottom strip
+        // map the floor strip [0,0.16] to the bars' lower tips [0.40,0.16] (flipped)
+        float ry = mix(0.40, 0.16, uv.y / 0.16);
+        vec3 s = texture(scene, vec2(uv.x, ry)).rgb;
+        // decay the previous pool, then add the dim underglow (surges on the drop)
+        vec3 fb = texture(self_tex, uv).rgb * (0.80 + slam * 0.05);
+        fb += s * (0.10 + lows * 0.16 + slam * 0.28) * band;
+        fb *= band;                                       // hard-confine to the bottom strip
+        fb = min(fb, vec3(2.5));                          // stop HDR runaway
+        return vec4(fb, 1.0);
+    }
+  """
+}
+
+# =====================================================================
+# BLOOM: two-pass separable Gaussian at quarter res (docs §8).
+#   Threshold prefilter so only hot caps/sparks/floor pool bloom — the deep
+#   background never accumulates into a gray wash.
+# =====================================================================
+pass bloom_h {
+  target: bloomA
+  blend: none
+  inputs: scene, glowb
+  shader: """
+    vec4 render(vec2 uv) {
+        vec4 c = blur9(scene, uv, vec2(1.0, 0.0) / iRes)
+               + blur9(glowb, uv, vec2(1.0, 0.0) / iRes) * 0.5;
+        vec3 b = max(c.rgb - 1.7, vec3(0.0));   // high knee — ONLY hot glare caps bloom
+        // bloom pulses with the kick flash so caps GLARE on the beat (not a constant swell)
+        return vec4(b * (1.0 + beatflash * 2.0), 1.0);
+    }
+  """
+}
+pass bloom_v {
+  target: bloomB
+  blend: none
+  inputs: bloomA
+  shader: """
+    vec4 render(vec2 uv) { return blur9(bloomA, uv, vec2(0.0, 1.0) / iRes); }
+  """
+}
+
+# =====================================================================
+# IMAGE: composite + drop-gated impact (shake/chromab/bloom-boost) +
+#        WHISPER-subtle glitch post (datamosh, channel split, scanlines,
+#        grain, rare invert). Echoes hyperglitch but dialed WAY down.
+# =====================================================================
+image {
+  inputs: scene, glowb, bloomB
+  shader: """
+    // HDR composite sampled per-channel for the chroma split
+    vec3 comp(vec2 uv) {
+        return texture(scene, uv).rgb + texture(glowb, uv).rgb * 0.8;
+    }
+
+    vec4 render(vec2 uv) {
+        // ---- beat-locked screen shake: a small firm jolt on each kick, none between ----
+        vec2 suv = uv + shake(beatflash * 0.006, iTime);
+
+        // ---- blocky datamosh row-tear, gated tight to onsets * glitch_amt ----
+        // SUBTLE: lower amplitude than hyperglitch, fewer rows torn.
+        vec2 guv = suv;
+        float ga = glitch * glitch_amt;
+        if (ga > 0.01) {
+            float row = floor(guv.y * 22.0);
+            float hr  = hash21(vec2(row, floor(gseed * 911.0)));
+            float sel = step(0.74, hash21(vec2(row * 1.7 + 3.1, gseed * 521.0)));  // rare rows only
+            guv.x += (hr - 0.5) * ga * 0.10 * sel;                                  // small shove
+        }
+
+        // ---- hard chromatic channel split: gentle baseline + a kick-locked pulse ----
+        float ca = 0.0008 + beatflash * 0.003 + glitch * 0.0022;
+        vec3 col;
+        col.r = comp(guv + vec2(ca, 0.0)).r;
+        col.g = comp(guv).g;
+        col.b = comp(guv - vec2(ca, ca * 0.5)).b;
+
+        // ---- bloom over the top (boosted by drop in the prefilter) ----
+        col += texture(bloomB, guv).rgb * bloom_amt;
+
+        // ---- tonemap, then RARE 1-frame inverted flash (every 16th kick) ----
+        col = aces(col * 1.1);
+        // rare inverted flash tinted MAGENTA/VIOLET so the invert never reads green/cyan
+        col = mix(col, (vec3(1.0) - col) * vec3(1.0, 0.55, 0.95), step(0.5, invflash));
+
+        // ---- scanlines + vignette + light grain + black crush ----
+        col *= 0.93 + 0.07 * sin(uv.y * iRes.y * 3.14159265);   // gentle scanlines
+        col *= vignette(uv, 0.40);
+        col += (grain(uv * iRes, iTime) - 0.5) * 0.035;
+        col = max(col - 0.012, vec3(0.0));                       // blacks stay BLACK
+
+        return vec4(col, 1.0);
+    }
+  """
+}

@@ -1,0 +1,13 @@
+# Build output
+/build/
+/wayviz
+
+# Headless snapshot frames (--snap writes PREFIX-t*.ppm)
+*.ppm
+
+# Editor / OS cruft
+*.swp
+*~
+.DS_Store
+.cache/
+compile_commands.json

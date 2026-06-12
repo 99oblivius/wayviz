@@ -1,0 +1,321 @@
+meta {
+  name: "Subquake"
+  author: "wayviz"
+  description: "Seismic frequency resonator - radius IS the spectrum. Concentric frequency rings (each PER-BIN normalized so every band lives on its own terms - no maxing, no low bias) ramp CRIMSON -> MAGENTA -> VIOLET -> SILVER outward and undulate like tectonic plates under an organic sub-driven quake: a gentle continuous tremor at low level that ERUPTS on strong kicks into crimson shockwaves with a silver front that rupture the rings outward. A deep arterial BLOOD-RED molten sub core breathes at the centre, spitting blood-red ember dust that cools to silver at the rim, threaded by violet spokes. Silver glare and screen-quake fire only on strong, on-tempo low hits. Deep blacks, whisper glitch - a vampiric satanic palette: blood red, magenta, violet, silver on black."
+}
+
+# =====================================================================
+# PARAMS - live knobs (hot-reload to tune)
+# =====================================================================
+param quake_amt   = 1.0  min 0.0  max 2.5    # seismic displacement / shockwave force
+param bloom_amt   = 0.7  min 0.0  max 3.0    # bloom mix into final image
+param flash_floor = 0.12 min 0.0  max 0.5    # min ABSOLUTE loudness (rawrms) for a white glare flash
+param hit_floor   = 0.10 min 0.0  max 0.5    # min loudness for the HARD kick (shockwave / quake)
+param norm_floor  = 0.06 min 0.01 max 0.4    # per-bin AGC floor: lower = quieter freqs ring harder too
+param exposure    = 1.0  min 0.3  max 3.0    # pre-tonemap gain
+
+# =====================================================================
+# SIGNALS - the seismograph
+# =====================================================================
+
+# --- gentle kick: ONLY drives the ember particles (not the maxed flash/shake) -
+signal kick   = trigger(bassflux, 1.2, 0.14)
+signal punch  = env(kick, 0.18)                  # soft body env (particle colour / spokes)
+
+# --- BEAT FLASH: white ring/core glare + chroma pulse fire ONLY here. A sharp
+#     pulse on each strong, ON-TEMPO low hit. TEMPO via the engine beat detector
+#     (0.25 s refractory); LOUDNESS via the PRE-AGC rawrms (the normalized bands
+#     read high even when the bass is quiet, which is what kept the old version
+#     "always maxed"). Below flash_floor it is 0 -> quiet parts never glare.
+signal beatedge  = trigger(beat, 0.5)
+signal lowloud   = smooth(rawrms, 0.004, 0.06)
+signal loudgate  = smoothstep(flash_floor, flash_floor * 2.0, lowloud)
+signal beatflash = env(beatedge, 0.09) * loudgate
+
+# --- HARD KICK: the seismic event. Only genuinely STRONG low hits (high bassflux
+#     threshold + long refractory + absolute-loudness gate) rupture a shockwave
+#     and quake the screen - so they punctuate instead of spamming. ------------
+signal hardkick = trigger(bassflux, 1.6, 0.20) * step(hit_floor, lowloud)
+signal quake    = env(hardkick, 0.24)            # shockwave radius / screen-quake env
+signal shock    = env(hardkick, 0.09)            # razor shock front
+signal shockseed = latch(hardkick, rand())       # each rupture lands a little differently
+
+# --- LOW-END power from MASTER-AGC band() (keeps TRUE relative weight, so the
+#     core swings with the real sub instead of pinning to 1). pow() keeps quiet
+#     parts subtle. This is the continuous low-level life + the core drive. ----
+signal subpow = pow(band(25.0, 75.0), 1.5)       # sub core power
+signal lowpow = pow(band(25.0, 170.0), 1.3)      # broad low end -> the tremor
+signal core   = smooth(subpow, 0.03, 0.20)       # molten core breath
+signal tremor = smooth(lowpow, 0.02, 0.12)       # continuous seismic tremor amplitude
+
+# --- MACRO dynamics: drop = build->drop contrast (gentle in builds, big on drop)
+signal impact = pow(clamp(drop, 0.0, 1.5), 1.2)
+
+# --- audio-warped clocks + slow drift + RARE mandala fold step --------------
+signal wtime = accum(0.25 + core * 1.2 + quake * 2.2)   # bass-warped seismic time
+signal spin  = accum(0.035 + tremor * 0.07)             # accumulated mandala rotation
+signal drift = accum(0.011)                             # slow palette drift
+signal foldstep = counter(everyn(hardkick, 8), 3)       # fold count steps every 8 HARD kicks only
+
+# =====================================================================
+# BUFFERS - HDR throughout
+# =====================================================================
+buffer norm   { width: 1024  height: 1  format: rgba16f  persistent: true  filter: nearest }  # per-bin AGC max
+buffer scene  { format: rgba16f }                      # HDR mandala + particles
+buffer trail  { format: rgba16f  persistent: true }    # radial shockwave smear
+buffer bloomA { scale: 0.25  format: rgba16f }
+buffer bloomB { scale: 0.25  format: rgba16f }
+
+# =====================================================================
+# PASS: PER-BIN AGC. Each texel x = a frequency; .r tracks that frequency's
+#   own slow-decaying max, so the mandala can normalize every band to ITS OWN
+#   range -> all rings live on their own terms, no maxing, no low-freq bias.
+# =====================================================================
+pass normalize {
+  target: norm
+  blend: none
+  inputs: self
+  shader: """
+    vec4 render(vec2 uv) {
+        float spec = spectrum(uv.x);
+        float binMax = max(spec, texture(self_tex, uv).r * exp2(-iDt / 3.0));   // ~3 s decay
+        return vec4(max(binMax, 1e-4), 0.0, 0.0, 1.0);
+    }
+  """
+}
+
+# =====================================================================
+# PASS: the seismic frequency resonator (radius = frequency)
+#   center -> rim = sub -> air. Concentric per-bin-normalized rings undulate
+#   under an organic sub-driven quake; a molten core breathes at the middle;
+#   strong kicks rupture a shockwave outward.
+# =====================================================================
+pass mandala {
+  target: scene
+  blend: none
+  inputs: norm
+  shader: """
+    // radius/freq -> colour: VAMPIRIC ramp. CRIMSON(low) -> MAGENTA -> VIOLET ->
+    // SILVER(high). Colour IS the radial frequency axis, so the bands read as
+    // the spectrum - entirely blood/magenta/violet/silver, no rainbow.
+    vec3 satanRamp(float t) {            // 0 = low freq .. 1 = high freq
+        t = clamp(t, 0.0, 1.0) * 4.0;
+        vec3 c0 = vec3(2.6, 0.05, 0.10);    // deep BLOOD RED
+        vec3 c1 = vec3(3.4, 0.07, 0.30);    // arterial CRIMSON
+        vec3 c2 = vec3(3.0, 0.10, 1.30);    // hot MAGENTA
+        vec3 c3 = vec3(1.5, 0.10, 2.60);    // neon VIOLET
+        vec3 c4 = vec3(1.9, 1.95, 2.25);    // cool SILVER
+        if (t < 1.0) return mix(c0, c1, t);
+        if (t < 2.0) return mix(c1, c2, t - 1.0);
+        if (t < 3.0) return mix(c2, c3, t - 2.0);
+        return mix(c3, c4, t - 3.0);
+    }
+    vec3 hueOf(float fx) {
+        // start past pure red so the rings ramp CRIMSON -> MAGENTA -> VIOLET ->
+        // SILVER outward; tiny drift wobble keeps it alive.
+        float t = mix(0.12, 1.0, pow(fx, 0.9)) + sin(drift * 6.2831853) * 0.012;
+        return satanRamp(t);
+    }
+
+    vec4 render(vec2 uv) {
+        vec2 p = cuv(uv);
+
+        // ---- SEISMIC QUAKE: organic fbm domain-warp. A gentle CONTINUOUS
+        // tremor (low-level life) that ERUPTS on a hard kick - the rings stop
+        // being dead circles and ripple like tectonic plates.
+        float qa = (0.022 + tremor * 0.06 + quake * 0.14) * quake_amt;
+        // two octaves: a broad sway + a finer ripple, so the rings quake like
+        // tectonic plates rather than sliding around as rigid circles.
+        vec2 w = vec2(fbm(p * 4.5 + wtime * 0.30),  fbm(p * 4.5 + 11.0 - wtime * 0.26)) - 0.5
+               + (vec2(fbm(p * 9.0 - wtime * 0.40), fbm(p * 9.0 + 5.0 + wtime * 0.35)) - 0.5) * 0.5;
+        p += w * qa;
+
+        // ---- kick implosion: the whole field punches inward on the rupture
+        p /= 1.0 + quake * 0.12 + core * 0.03;
+        float rad = length(p);
+
+        // ---- kaleidoscope (angular symmetry only - radius is preserved) -----
+        float folds = 6.0 + foldstep * 2.0;             // 6 -> 8 -> 10 -> 12
+        vec2 q = rot(p, spin * 0.3);
+        vec2 k = kale(q, folds);
+        float ang = atan(k.y, k.x) / 6.2831853 + 0.5;   // 0..1 around the mandala
+
+        vec3 col = vec3(0.0);
+
+        float coreR = 0.11 + core * 0.05 + quake * 0.03;
+        float rimR  = 1.02;
+
+        // ============================================================
+        // CONCENTRIC FREQUENCY RINGS - radius = frequency, PER-BIN normalized.
+        //   Map the radius to a discrete frequency band; its per-bin energy
+        //   sets the ring's THICKNESS and brightness, so a loud band swells to
+        //   a fat bright ring while a quiet one is a thin thread - every band
+        //   alive on its own terms (no maxing, no low bias).
+        // ============================================================
+        float NB = 16.0;                                       // fewer, BOLDER frequency rings
+        float t  = clamp((rad - coreR) / (rimR - coreR), 0.0, 1.0);
+        float bi = floor(t * NB);
+        float fx = (bi + 0.5) / NB;                            // this ring's frequency
+        float binMax = texture(norm, vec2(fx, 0.5)).r;         // its own slow max
+        float specN  = clamp(spectrum(fx) / max(binMax, norm_floor), 0.0, 1.3);
+        // ring radius (+ a wave wobble around the angle so it lives)
+        float wob = wave(fract(ang * 3.0 + wtime * 0.05)) * 0.010 * (0.5 + tremor);
+        float ringRad = coreR + (bi + 0.5) / NB * (rimR - coreR) + wob;
+        float thick = 0.003 + specN * 0.030;                   // quiet = thin thread, LOUD = fat bold band
+        float dr = abs(rad - ringRad);
+        float ringMask = smoothstep(thick, thick * 0.35, dr);
+        vec3 hue = hueOf(fx);
+        // angular texture: each band's energy pools into kaleidoscopic ARCS
+        // around its ring (a seismic record) instead of a flat uniform circle.
+        float angTex = 0.30 + 0.70 * fbm(vec2(ang * 8.0, fx * 14.0) - wtime * 0.20);
+        col += hue * ringMask * (0.14 + specN * (0.6 + 2.2 * angTex) + impact * 0.5);
+        // SILVER glare on the LOUD ring arcs - only on a strong on-beat hit
+        col += vec3(1.9, 2.0, 2.3) * ringMask * specN * angTex * step(0.4, specN) * (0.15 + beatflash * 2.8);
+
+        // ============================================================
+        // MOLTEN SUB CORE - breathes with the real sub, bulges organically.
+        // ============================================================
+        float warp = (fbm(k * 6.0 + wtime * 0.5) - 0.5) * (0.02 + core * 0.05 + quake * 0.05);
+        float dcore = sdCircle(p, coreR) - warp;
+        float coreFill = fill(dcore);
+        float coreGlow = glow(dcore + 1e-3, 0.016, 1.9);
+        float lavaTex = 0.4 + fbm(k * 4.0 - wtime * 0.35) * 0.8;
+        // DEEP ARTERIAL BLOOD-RED molten core: dark venous red -> hot crimson.
+        vec3 lava = mix(vec3(2.4, 0.04, 0.10), vec3(3.6, 0.12, 0.34), lavaTex);
+        col += lava * coreFill * (0.7 + core * 2.6 + quake * 1.8);
+        col += vec3(3.4, 0.08, 0.22) * coreGlow * (0.4 + core * 2.0 + quake * 1.4);
+        // SILVER core glare ONLY on a loud beat
+        col += vec3(1.9, 2.0, 2.3) * coreGlow * beatflash * 2.2;
+
+        // ============================================================
+        // SEISMIC SHOCKWAVE - ruptures outward on a HARD kick only.
+        // ============================================================
+        float swR = coreR + quake * (0.85 + shockseed * 0.15) * quake_amt;
+        float ds  = abs(rad - swR);
+        // CRIMSON body with a razor SILVER front
+        col += vec3(3.4, 0.10, 0.30) * glow(ds + 1e-3, 0.006, 1.8) * (quake * 2.0 + shock * 1.4);
+        col += vec3(1.9, 2.0, 2.3) * stroke(ds, 0.006) * 1.6 * (quake * 2.0 + shock * 1.4);
+
+        // ============================================================
+        // ANGULAR SPOKES - make the kaleidoscope symmetry read; subtle, lit by
+        // the tremor with an on-beat accent. Faded near core + at the rim.
+        // ============================================================
+        float af = fract(atan(q.y, q.x) / 6.2831853 * folds);
+        float sectd = min(af, 1.0 - af) / folds;
+        float spoke = smoothstep(0.0032, 0.0006, sectd * rad);
+        col += vec3(1.4, 0.10, 2.6) * spoke * (0.05 + tremor * 0.5 + beatflash * 0.7)
+             * smoothstep(coreR, coreR + 0.12, rad) * smoothstep(1.3, 0.5, rad);
+
+        // dark void at the very centre + outer falloff -> deep blacks
+        float r0 = length(p);
+        col *= smoothstep(0.02, 0.05, r0);
+        col *= smoothstep(1.5, 0.55, r0) + 0.03;
+        return vec4(col, 1.0);
+    }
+  """
+}
+
+# =====================================================================
+# PARTICLES: ember dust - erupts from the core on hits, drifts at rest.
+# =====================================================================
+particles embers {
+  count: 49152
+  target: scene
+  blend: add
+  shape: spark
+  # ambient drift + gentle per-kick pop + violent burst on the HARD kick
+  spawn: 350 + kick * 11000 + hardkick * 30000 + core * 3500
+  life:  0.5 + rnd * 1.4
+  # seed near the molten core (most) with a sparse rim-dust population (~15%)
+  pos:   dir(rnd * 6.2831853) * mix(0.07 + rnd2 * 0.05, 0.85 + rnd2 * 0.18, step(0.85, rnd4))
+  # core embers blast OUTWARD, scaled by the kick; rim dust drifts tangentially
+  vel:   mix(dir(rnd * 6.2831853) * (0.5 + iBassFlux * 1.3) * (0.5 + rnd3), dir(rnd * 6.2831853 + 1.5708) * (0.07 + rnd3 * 0.12), step(0.85, rnd4))
+  # gentle pull back toward the core + curl turbulence
+  acc:   (pos / max(length(pos), 0.06)) * (0.45 - length(pos)) * 1.8 + curl(pos * 2.3 + iTime * 0.25) * 0.5
+  drag:  1.0
+  size:  mix(0.0040, 0.0018, step(0.85, rnd4)) * (1.0 - t01 * 0.5)
+  # BLOOD-RED ember dust near the core, SILVER dust at the rim, fading with age
+  color: vec4(mix(vec3(3.4, 0.10, 0.28), vec3(1.85, 1.95, 2.25), step(0.85, rnd4)) * (0.55 + punch * 1.4) * (1.0 - t01), 1.0 - t01)
+}
+
+# =====================================================================
+# PASS: radial feedback - shockwave ghosts ripple outward then fade.
+# =====================================================================
+pass feedback {
+  target: trail
+  blend: none
+  inputs: self, scene
+  shader: """
+    vec4 render(vec2 uv) {
+        vec2 p = cuv(uv);
+        p = rot(p, 0.010 + quake * 0.030);          // gentle rotational smear
+        p *= 0.988 - quake * 0.030;                 // rest: drift out slowly; rupture: shock OUT
+        vec2 z = p / vec2(iAspect, 1.0) * 0.5 + 0.5;
+        // decay + cool toward UV as ghosts age (so trails never warm-wash)
+        vec3 fb = texture(self_tex, z).rgb * 0.82 * vec3(0.90, 0.86, 1.02);
+        // die near the centre so the molten core stays punchy & black-rimmed
+        fb *= smoothstep(0.04, 0.20, length(cuv(uv)));
+        // inject ONLY the bright crests (ring/core/shock) so dim glow never
+        // accumulates into a plateau
+        vec3 s = texture(scene, uv).rgb;
+        fb += max(s - 1.0, vec3(0.0)) * 0.16;
+        fb = min(fb, vec3(2.5));
+        return vec4(fb, 1.0);
+    }
+  """
+}
+
+# =====================================================================
+# BLOOM: two-pass gaussian at quarter res (threshold prefilter).
+# =====================================================================
+pass bloom_h {
+  target: bloomA
+  blend: none
+  inputs: scene
+  shader: """
+    vec4 render(vec2 uv) {
+        vec4 c = blur9(scene, uv, vec2(1.0, 0.0) / iRes);
+        vec3 b = max(c.rgb - 1.5, vec3(0.0));   // high knee - only hot cores/glare bloom
+        return vec4(b, 1.0);
+    }
+  """
+}
+pass bloom_v {
+  target: bloomB
+  blend: none
+  inputs: bloomA
+  shader: """
+    vec4 render(vec2 uv) { return blur9(bloomA, uv, vec2(0.0, 1.0) / iRes); }
+  """
+}
+
+# =====================================================================
+# IMAGE: composite + WHISPER glitch. Shake on the seismic rupture only;
+#        chroma pulse on the loud beat only. No datamosh, no invert.
+# =====================================================================
+image {
+  inputs: scene, trail, bloomB
+  shader: """
+    vec4 render(vec2 uv) {
+        // screen-quake: only a HARD kick jolts the frame (no constant tremor on screen)
+        vec2 suv = uv + shake(quake * 0.012 * quake_amt, iTime);
+
+        // subtle chromatic aberration: gentle baseline + a kick-locked pulse
+        float ca = 0.0008 + beatflash * 0.004;
+        vec3 col = chromab(scene, suv, ca) + texture(trail, suv).rgb * 0.5;
+
+        col += texture(bloomB, suv).rgb * bloom_amt;
+
+        // tonemap
+        col = aces(col * exposure);
+
+        // scanlines + vignette + light grain + black crush
+        col *= 0.93 + 0.07 * sin(uv.y * iRes.y * 3.14159265);
+        col *= vignette(uv, 0.42);
+        col += (grain(uv * iRes, iTime) - 0.5) * 0.035;
+        col = max(col - 0.012, vec3(0.0));     // blacks stay BLACK
+
+        return vec4(col, 1.0);
+    }
+  """
+}

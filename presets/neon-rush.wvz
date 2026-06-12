@@ -1,0 +1,291 @@
+meta {
+  name: "Neon Rush"
+  author: "wayviz"
+  description: "Melodic dubstep synthwave horizon run — bass-surged perspective grid, spectrum-carved sun, frequency mountains, warp-star streaks, spectrogram aurora"
+}
+
+# =====================================================================
+#  PARAMS — live knobs (hot-reload to tune)
+# =====================================================================
+param speed      = 1.0  min 0.2 max 3.0    # overall road / warp speed multiplier
+param sun_size   = 0.30 min 0.10 max 0.50  # radius of the horizon sun
+param bloom_amt  = 0.85 min 0.0 max 2.0    # bloom mix in the final composite
+param trail_keep = 0.84 min 0.50 max 0.96  # feedback decay for streak trails
+
+# =====================================================================
+#  SIGNALS — the nervous system
+# =====================================================================
+
+# --- instant timescale: kick detection + strobe ---
+signal kick   = trigger(bassflux, 1.15, 0.13)   # debounced kick (refractory 130 ms)
+signal punch  = env(kick, 0.32)                 # percussive body — drives surge/flare
+signal flash  = env(kick, 0.07)                 # ultra-short strobe — screen pop
+signal snare  = trigger(flux, 1.25, 0.12)       # broadband transient (snare/clap)
+signal lift   = env(snare, 0.20)                # snare shimmer envelope
+
+# --- beat timescale: smoothed band energies ---
+signal bass_e = smooth(bass + sub * 0.6, 0.03, 0.16)   # weighty low end, fast attack
+signal energy = smooth(rms, 0.08, 0.45) + 0.04         # overall drive (floored: never dead)
+
+# --- audio-warped clocks: the road SURGES on the drop ---
+signal road_spd = (1.6 + bass_e * 3.2 + punch * 5.5) * speed
+signal road_t   = accum(road_spd)                       # grid scroll position
+signal drift_t  = accum(0.015 + energy * 0.03)          # phrase-scale slow drift
+
+# --- latched per-hit values ---
+signal hue_l     = latch(kick, rand())                  # fresh hue every kick
+signal pal_phase = counter(everyn(kick, 4), 8) / 8      # palette advances every 4th kick
+
+# --- derived ---
+signal warp      = 0.5 + energy * 1.6 + punch * 2.2     # streak fly-by speed factor
+signal horizon_y = 0.1                                  # horizon height (centered coords)
+
+# =====================================================================
+#  BUFFERS
+# =====================================================================
+
+buffer scene  { format: rgba16f }                       # world render (HDR)
+buffer trail  { format: rgba16f  persistent: true }     # streak feedback / motion blur
+buffer bloomA { scale: 0.25  format: rgba16f }          # bloom ping
+buffer bloomB { scale: 0.25  format: rgba16f }          # bloom pong
+
+# =====================================================================
+#  TRAIL FEEDBACK — radial smear away from the vanishing point.
+#  Runs BEFORE the particle draws so this frame's streaks land on top.
+# =====================================================================
+
+pass trail_fade {
+  target: trail
+  blend: none
+  inputs: self
+  shader: """
+    vec4 render(vec2 uv) {
+        // vanishing point in uv space (horizon_y is in centered coords)
+        vec2 vp = vec2(0.5, 0.5 + horizon_y * 0.5);
+        // sample slightly toward the vp -> content slides OUTWARD each frame
+        float zoom = 1.0 - 0.030 - punch * 0.025;
+        vec2 z = vp + (uv - vp) * zoom;
+        vec3 fb = texture(self_tex, z).rgb * trail_keep;
+        return vec4(min(fb, vec3(8.0)), 1.0);   // clamp HDR runaway
+    }
+  """
+}
+
+# =====================================================================
+#  PARTICLES — warp stars + sun sparks, both into the trail buffer
+# =====================================================================
+
+# Warp-star streaks: spawn near the vanishing point, accelerate outward.
+particles warp_streaks {
+  count: 16384
+  target: trail
+  blend: add
+  shape: streak
+  spawn: 160 + energy * 1100 + punch * 3500
+  life:  0.45 + rnd * 0.7
+  pos:   vec2(0.0, horizon_y) + dir(rnd * 6.2831853) * (0.02 + rnd2 * rnd2 * 0.35)
+  vel:   dir(rnd * 6.2831853) * (0.22 + rnd3 * 0.55) * warp
+  acc:   (pos - vec2(0.0, horizon_y)) * (2.2 + punch * 7.0)
+  drag:  0.0
+  size:  0.0022 + rnd4 * 0.002 + t01 * 0.001
+  # dim streaks heading down across the road so the grid stays readable
+  color: vec4(palette_synthwave(hue_l * 0.6 + pal_phase + rnd2 * 0.25) * (1.1 + punch * 1.6), (1.0 - t01) * (0.18 + 0.55 * smoothstep(0.0, 0.1, t01)) * (0.35 + 0.65 * smoothstep(-0.6, 0.1, vel.y / max(length(vel), 1e-4))))
+}
+
+# Sun sparks: embers blasted off the sun rim on each kick, curl-drift up.
+particles sun_sparks {
+  count: 4096
+  target: trail
+  blend: add
+  shape: spark
+  spawn: kick * 4200 + lift * 800
+  life:  0.4 + rnd * 0.6
+  pos:   vec2(0.0, horizon_y + sun_size * 0.85) + dir(rnd * 6.2831853) * sun_size * (0.85 + rnd2 * 0.2)
+  vel:   dir(rnd * 6.2831853) * (0.4 + rnd3 * 0.8)
+  acc:   vec2(0.0, 0.35) + curl(pos * 3.0 + iTime * 0.5) * 0.6
+  drag:  2.2
+  size:  0.0035 * (1.0 - t01 * 0.6)
+  color: vec4(mix(vec3(1.0, 0.5, 0.15), vec3(1.0, 0.15, 0.5), rnd2) * (1.3 - t01 * 1.0), (1.0 - t01) * 0.8)
+}
+
+# =====================================================================
+#  WORLD — sky, aurora, sun, mountains, road grid. One HDR pass.
+# =====================================================================
+
+pass world {
+  target: scene
+  blend: none
+  shader: """
+    #define TAU 6.2831853
+
+    vec4 render(vec2 uv) {
+        vec2 p  = cuv(uv);
+        float yh = horizon_y;
+        float ground = smoothstep(0.002, -0.002, p.y - yh);   // 1 below horizon
+
+        // ---- palette: hot pink / violet / orange over deep indigo ----
+        vec3 PINK   = vec3(1.00, 0.12, 0.55);
+        vec3 VIOLET = vec3(0.45, 0.15, 1.00);
+        vec3 ORANGE = vec3(1.00, 0.45, 0.10);
+        vec3 INDIGO = vec3(0.03, 0.02, 0.10);
+        vec3 tint   = palette_synthwave(hue_l * 0.5 + pal_phase);   // per-hit accent
+
+        // =========================== SKY ===========================
+        float sky_t = clamp((p.y - yh) * 1.1, 0.0, 1.0);
+        vec3 col = mix(ORANGE * 0.16 + PINK * 0.09, INDIGO * 0.7,
+                       smoothstep(0.0, 0.6, sky_t));
+
+        // stars: hashed cells, twinkle with air band
+        vec2 sp = p * 26.0 + vec2(drift_t * 0.3, 0.0);
+        float star = step(0.985, hash21(floor(sp)));
+        star *= smoothstep(0.35, 0.9, sky_t);
+        star *= 0.3 + 0.7 * hash21(floor(sp) + 7.0) * (0.4 + iAir * 2.0);
+        col += vec3(0.8, 0.85, 1.0) * star * 0.7;
+
+        // aurora: scrolling spectrogram history rising into the sky.
+        // x -> frequency, height -> age (each kick paints a rising band)
+        float aage = clamp((p.y - yh - 0.35) * 1.6, 0.0, 1.0);
+        float sg   = spectrogram(clamp(abs(p.x) * 0.6, 0.0, 1.0), aage);
+        float aur  = pow(sg, 1.5) * smoothstep(yh + 0.28, yh + 0.55, p.y);
+        aur *= smoothstep(1.6, 1.0, abs(p.x));     // keep the corners black
+        col += mix(VIOLET, vec3(0.1, 0.7, 0.7), aage) * aur * 0.45;
+
+        // =========================== SUN ===========================
+        vec2 sc = p - vec2(0.0, yh + sun_size * 0.85);
+        float sa = atan(sc.y, sc.x);
+        float sx = abs(sa) / 3.14159;                 // angle -> spectrum index
+        float scallop = spectrum(sx);                 // rim carved by the spectrum
+        float R = sun_size * (1.0 + punch * 0.10 + bass_e * 0.06);
+        float d_sun = length(sc) - R * (1.0 + scallop * 0.16);
+        float sy = sc.y / R;
+
+        // retro stripes: gaps grow toward the bottom, scroll with road_t
+        float thr = mix(0.55, -1.5, smoothstep(-0.9, 0.35, sy));
+        float stripes = step(thr, sin(sy * 26.0 + road_t * 0.35));
+        vec3 sun_col = mix(PINK * 1.05, vec3(1.0, 0.72, 0.22) * 1.25,
+                           smoothstep(-1.0, 1.0, sy));
+        col = mix(col, sun_col, fill(d_sun) * stripes * (1.0 - ground));
+
+        // rim flare: blooms hard with the kick
+        col += (PINK * 0.7 + ORANGE * 0.5)
+             * glow(d_sun, 0.010 + punch * 0.016, 1.5)
+             * (0.18 + punch * 1.3 + bass_e * 0.3) * (1.0 - ground);
+
+        // ======================= MOUNTAINS =========================
+        // glowing ridge lines whose height IS the spectrum
+        float mx = abs(p.x);
+
+        // far layer (violet, dimmer)
+        float maskF = smoothstep(0.08, 0.55, mx);
+        float hF = (0.03 + mx * 0.10 + spectrum(clamp(mx * 0.45 + 0.04, 0.0, 1.0)) * 0.32) * maskF;
+        float dF = p.y - (yh + hF);
+        float fillF = smoothstep(0.003, -0.003, dF) * (1.0 - ground);
+        col = mix(col, INDIGO * 0.35, fillF);
+        col += VIOLET * 1.3 * glow(dF, 0.004, 1.6) * 0.55 * maskF * (1.0 - ground);
+
+        // near layer (pink crest, darker fill, punch-reactive)
+        float maskN = smoothstep(0.25, 0.95, mx);
+        float hN = (0.03 + mx * 0.14 + spectrum(clamp(mx * 0.55 + 0.02, 0.0, 1.0)) * 0.50) * maskN;
+        float dN = p.y - (yh + hN);
+        float fillN = smoothstep(0.003, -0.003, dN) * (1.0 - ground);
+        col = mix(col, INDIGO * 0.18, fillN);
+        col += mix(PINK, tint, 0.4) * 1.5 * glow(dN, 0.005, 1.7)
+             * (0.55 + punch * 1.0) * maskN * (1.0 - ground);
+
+        // ========================= ROAD ============================
+        float h = max(yh - p.y, 1e-4);
+        float z = 0.25 / h;                       // perspective depth (cam height 0.25)
+        vec2 w  = vec2(p.x * z * 4.0, z + road_t);  // world-plane coords (scrolling)
+        float fog = exp(-z * 0.08);
+
+        // AA grid core via screen-space derivatives + world-space glow halo
+        vec2 gw = abs(fract(w) - 0.5);
+        vec2 fw = fwidth(w);
+        float linex = 1.0 - min(gw.x / max(fw.x, 1e-5) / 1.2, 1.0);
+        float linez = 1.0 - min(gw.y / max(fw.y, 1e-5) / 1.2, 1.0);
+        float halox = exp(-gw.x * gw.x * 60.0);
+        float haloz = exp(-gw.y * gw.y * 60.0);
+
+        vec3 road = INDIGO * 0.30 * fog;
+        road += PINK * (linex * 1.8 + halox * 0.40) * fog * (0.6 + punch * 0.8);
+        road += mix(PINK, tint, 0.5) * (linez * 2.8 + haloz * 0.50) * fog
+              * (0.65 + punch * 1.8);
+
+        // kick wavefront: a hot bar races from the horizon toward the camera
+        float zf = punch * 22.0;
+        road += mix(ORANGE, PINK, 0.35) * 2.4 * exp(-abs(z - zf) * 0.45) * punch;
+
+        // sun reflection stripe down the road
+        road += mix(ORANGE, PINK, 0.4) * exp(-abs(p.x) * 7.0) * fog
+              * 0.4 * (0.5 + bass_e);
+
+        col = mix(col, road, ground);
+
+        // ==================== HORIZON WAVE-LINE ====================
+        // the horizon itself is the oscilloscope
+        float wv = wave(uv.x) * (0.012 + energy * 0.02);
+        float dh = p.y - (yh + wv);
+        col += mix(ORANGE, PINK, 0.5) * glow(dh, 0.004 + punch * 0.004, 1.2)
+             * (0.5 + flash * 2.0 + energy * 0.4);
+
+        // global strobe pop (kept subtle to protect the blacks)
+        col *= 1.0 + flash * 0.18;
+
+        return vec4(col, 1.0);
+    }
+  """
+}
+
+# =====================================================================
+#  BLOOM — quarter-res two-pass gaussian over scene + trail
+# =====================================================================
+
+pass bloom_h {
+  target: bloomA
+  blend: none
+  inputs: scene, trail
+  shader: """
+    vec4 render(vec2 uv) {
+        vec3 c = blur9(scene, uv, vec2(1.0, 0.0) / iRes).rgb
+               + blur9(trail, uv, vec2(1.0, 0.0) / iRes).rgb * 0.5;
+        return vec4(max(c - 0.18, vec3(0.0)), 1.0);   // soft threshold: keep blacks deep
+    }
+  """
+}
+
+pass bloom_v {
+  target: bloomB
+  blend: none
+  inputs: bloomA
+  shader: """
+    vec4 render(vec2 uv) {
+        return blur9(bloomA, uv, vec2(0.0, 1.0) / iRes);
+    }
+  """
+}
+
+# =====================================================================
+#  IMAGE — fisheye, shake, chroma, tonemap, scanline, vignette, grain
+# =====================================================================
+
+image {
+  inputs: scene, trail, bloomB
+  shader: """
+    vec4 render(vec2 uv) {
+        // kick shake + speed fisheye (warps harder on the drop)
+        vec2 suv = uv + shake(flash * 0.006, iTime * 60.0);
+        vec2 fuv = fisheye(suv, 0.10 + punch * 0.06);
+
+        vec3 col = chromab(scene, fuv, 0.004 + punch * 0.004);
+        col += texture(trail,  fuv).rgb * 0.55;
+        col += texture(bloomB, fuv).rgb * bloom_amt;
+
+        col = aces(col * (1.1 + flash * 0.18));
+        col *= vignette(uv, 0.48);
+        col *= 0.94 + 0.06 * sin(uv.y * iRes.y * 3.14159);     // faint scanlines
+        col += vec3(grain(uv * iRes * 0.6, iTime) - 0.5) * 0.03;
+
+        return vec4(col, 1.0);
+    }
+  """
+}
